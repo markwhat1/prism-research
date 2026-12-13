@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="824" viewBox="0 0 920 824" role="img" aria-label="libObj.so deep-analysis progress: 42.99%">
+<style>.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.sans{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}</style>
+<rect width="920" height="824" rx="10" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="42" fill="#f0f6fc" font-size="18" font-weight="700" class="sans">ILCE-6400 libObj.so Deep-Analysis Progress</text>
+<text x="24" y="64" fill="#8b949e" font-size="12" class="mono">ELF32 ARM | 20,860,436 B | sha256:60ffd2b0f31f...</text>
+<text x="876" y="66" text-anchor="end" fill="#39c5cf" font-size="28" font-weight="700" class="mono">42.99%</text>
+<rect x="24" y="88" width="872" height="224" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="44" y="114" fill="#f0f6fc" font-size="14" font-weight="600" class="sans">Weighted Maturity Metrics</text>
+<text x="44" y="148" fill="#c9d1d9" font-size="12" font-weight="600" class="sans">ELF ABI &amp; Init</text>
+<text x="220" y="148" fill="#8b949e" font-size="11" class="mono">w=15%</text>
+<rect x="270" y="137" width="470" height="12" rx="4" fill="#21262d"/><rect x="270" y="137" width="340.7" height="12" rx="4" fill="#39c5cf"/>
+<text x="876" y="148" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 72.50%  (n=10)</text>
+<text x="44" y="180" fill="#c9d1d9" font-size="12" font-weight="600" class="sans">Exported C++ API</text>
+<text x="220" y="180" fill="#8b949e" font-size="11" class="mono">w=20%</text>
+<rect x="270" y="169" width="470" height="12" rx="4" fill="#21262d"/><rect x="270" y="169" width="265.0" height="12" rx="4" fill="#39c5cf"/>
+<text x="876" y="180" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 56.38%  (n=1,853)</text>
+<text x="44" y="212" fill="#c9d1d9" font-size="12" font-weight="600" class="sans">[TAG] Subsystems</text>
+<text x="220" y="212" fill="#8b949e" font-size="11" class="mono">w=15%</text>
+<rect x="270" y="201" width="470" height="12" rx="4" fill="#21262d"/><rect x="270" y="201" width="143.9" height="12" rx="4" fill="#39c5cf"/>
+<text x="876" y="212" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 30.61%  (n=1,548)</text>
+<text x="44" y="244" fill="#c9d1d9" font-size="12" font-weight="600" class="sans">.ARM.exidx Functions</text>
+<text x="220" y="244" fill="#8b949e" font-size="11" class="mono">w=30%</text>
+<rect x="270" y="233" width="470" height="12" rx="4" fill="#21262d"/><rect x="270" y="233" width="140.5" height="12" rx="4" fill="#39c5cf"/>
+<text x="876" y="244" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 29.89%  (n=60,213)</text>
+<text x="44" y="276" fill="#c9d1d9" font-size="12" font-weight="600" class="sans">External UND Imports</text>
+<text x="220" y="276" fill="#8b949e" font-size="11" class="mono">w=20%</text>
+<rect x="270" y="265" width="470" height="12" rx="4" fill="#21262d"/><rect x="270" y="265" width="171.1" height="12" rx="4" fill="#39c5cf"/>
+<text x="876" y="276" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 36.40%  (n=1,919)</text>
+<rect x="24" y="330" width="872" height="426" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="44" y="358" fill="#f0f6fc" font-size="14" font-weight="600" class="sans">Domain Shards (10)</text>
+<text x="44" y="394" fill="#c9d1d9" font-size="12" class="sans">O1A  ELF ABI, .init_array, OSAL/UIPC &amp; ...</text>
+<text x="360" y="394" fill="#8b949e" font-size="11" class="mono">fn=22 exp=22</text>
+<rect x="520" y="384" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="384" width="158.7" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="394" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 61.04%</text>
+<text x="44" y="429" fill="#c9d1d9" font-size="12" class="sans">O1B  ux, ViewBase, InputService &amp; Layou...</text>
+<text x="360" y="429" fill="#8b949e" font-size="11" class="mono">fn=407 exp=409</text>
+<rect x="520" y="419" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="419" width="157.0" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="429" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 60.38%</text>
+<text x="44" y="464" fill="#c9d1d9" font-size="12" class="sans">O1C  GEN_* widgets &amp; CmnViewMenuData</text>
+<text x="360" y="464" fill="#8b949e" font-size="11" class="mono">fn=472 exp=472</text>
+<rect x="520" y="454" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="454" width="151.3" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="464" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 58.20%</text>
+<text x="44" y="499" fill="#c9d1d9" font-size="12" class="sans">O2A  ModelCamera, M_MEDIA, M_REPAIR &amp; I...</text>
+<text x="360" y="499" fill="#8b949e" font-size="11" class="mono">fn=188 exp=188</text>
+<rect x="520" y="489" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="489" width="105.0" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="499" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 40.39%</text>
+<text x="44" y="534" fill="#c9d1d9" font-size="12" class="sans">O2B  InfMovieEncoder, MprAcsr &amp; Movie/O...</text>
+<text x="360" y="534" fill="#8b949e" font-size="11" class="mono">fn=14 exp=14</text>
+<rect x="520" y="524" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="524" width="156.0" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="534" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 60.00%</text>
+<text x="44" y="569" fill="#c9d1d9" font-size="12" class="sans">O2C  ObjEffect, InfAVEFCT, InfDecoder &amp;...</text>
+<text x="360" y="569" fill="#8b949e" font-size="11" class="mono">fn=21 exp=21</text>
+<rect x="520" y="559" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="559" width="113.7" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="569" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 43.74%</text>
+<text x="44" y="604" fill="#c9d1d9" font-size="12" class="sans">O2D  ObjRenderer, ObjDisplay &amp; Highligh...</text>
+<text x="360" y="604" fill="#8b949e" font-size="11" class="mono">fn=35 exp=35</text>
+<rect x="520" y="594" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="594" width="119.8" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="604" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 46.06%</text>
+<text x="44" y="639" fill="#c9d1d9" font-size="12" class="sans">O2E  ObjSpeaker, AudioProcessor &amp; ObjMixer</text>
+<text x="360" y="639" fill="#8b949e" font-size="11" class="mono">fn=14 exp=14</text>
+<rect x="520" y="629" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="629" width="143.0" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="639" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 55.00%</text>
+<text x="44" y="674" fill="#c9d1d9" font-size="12" class="sans">O2F  USB, PTP, Network &amp; External Inter...</text>
+<text x="360" y="674" fill="#8b949e" font-size="11" class="mono">fn=48 exp=48</text>
+<rect x="520" y="664" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="664" width="111.2" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="674" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 42.77%</text>
+<text x="44" y="709" fill="#c9d1d9" font-size="12" class="sans">O9R  Residue: unclassified tags, export...</text>
+<text x="360" y="709" fill="#8b949e" font-size="11" class="mono">fn=58,992 exp=630</text>
+<rect x="520" y="699" width="260" height="10" rx="4" fill="#21262d"/><rect x="520" y="699" width="76.9" height="10" rx="4" fill="#58a6ff"/>
+<text x="876" y="709" text-anchor="end" fill="#f0f6fc" font-size="12" class="mono"> 29.56%</text>
+<text x="24" y="790" fill="#8b949e" font-size="11" class="sans">Generated by tools/research/render_libobj_status.py from docs/libobj-map/shards/ (formula: 0.15*ABI + 0.20*EXP + 0.15*TAG + 0.30*FUNC + 0.20*IMP)</text>
+</svg>
