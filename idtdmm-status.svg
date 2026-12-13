@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="370" viewBox="0 0 880 370" role="img" aria-label="idt_cam.bin + DmmConfig.bin Status: 77.77%">
+  <defs><style>
+    .bg{fill:#0d1117}.card{fill:#161b22;stroke:#30363d;stroke-width:1}
+    .title{fill:#f0f6fc;font:700 20px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .sub{fill:#8b949e;font:400 13px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .pct{fill:#58a6ff;font:700 26px ui-monospace,SFMono-Regular,Consolas,monospace}
+    .lbl{fill:#c9d1d9;font:600 12px ui-monospace,SFMono-Regular,Consolas,monospace}
+    .txt{fill:#8b949e;font:400 12px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .num{fill:#f0f6fc;font:600 12px ui-monospace,SFMono-Regular,Consolas,monospace}
+  </style></defs>
+  <rect class="bg" width="880" height="370"/>
+  <rect class="card" x="12" y="12" width="856" height="346" rx="10"/>
+  <text class="title" x="28" y="44">idt_cam.bin + DmmConfig.bin Status</text>
+  <text class="sub" x="28" y="66">IDT / DMM Phase-0 (624 seeded items across 7 shards)</text>
+  <text class="pct" x="852" y="52" text-anchor="end">77.77%</text>
+  <rect x="28" y="82" width="824" height="14" rx="4" fill="#21262d"/>
+  <rect x="28.00" y="82" width="460.86" height="14" fill="#3fb950"/>
+  <rect x="488.86" y="82" width="254.86" height="14" fill="#58a6ff"/>
+  <rect x="743.72" y="82" width="108.28" height="14" fill="#d29922"/>
+  <rect x="28" y="108" width="10" height="10" rx="2" fill="#3fb950"/>
+  <text class="txt" x="43" y="117">SPEC_READY: 349</text>
+  <rect x="188" y="108" width="10" height="10" rx="2" fill="#58a6ff"/>
+  <text class="txt" x="203" y="117">DECOMPILED: 193</text>
+  <rect x="348" y="108" width="10" height="10" rx="2" fill="#d29922"/>
+  <text class="txt" x="363" y="117">LOCATED: 82</text>
+  <rect x="508" y="108" width="10" height="10" rx="2" fill="#484f58"/>
+  <text class="txt" x="523" y="117">UNMAPPED: 0</text>
+  <text class="lbl" x="28" y="163">D1A</text>
+  <text class="txt" x="88" y="163">IDT header directory</text>
+  <text class="txt" x="455" y="163" text-anchor="end">3 items</text>
+  <rect x="472" y="153" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="153" width="225.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="163" text-anchor="end"> 75.00%</text>
+  <text class="lbl" x="28" y="191">D1B</text>
+  <text class="txt" x="88" y="191">IDT mode and scanout geometry</text>
+  <text class="txt" x="455" y="191" text-anchor="end">3 items</text>
+  <rect x="472" y="181" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="181" width="220.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="191" text-anchor="end"> 73.33%</text>
+  <text class="lbl" x="28" y="219">D1C</text>
+  <text class="txt" x="88" y="219">IDT init and DFE boundary (scope open)</text>
+  <text class="txt" x="455" y="219" text-anchor="end">1 items</text>
+  <rect x="472" y="209" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="209" width="300.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="219" text-anchor="end">100.00%</text>
+  <text class="lbl" x="28" y="247">D2A</text>
+  <text class="txt" x="88" y="247">DMM extent and parent address map</text>
+  <text class="txt" x="455" y="247" text-anchor="end">20 items</text>
+  <rect x="472" y="237" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="237" width="300.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="247" text-anchor="end">100.00%</text>
+  <text class="lbl" x="28" y="275">D2B</text>
+  <text class="txt" x="88" y="275">DMM unit opengate budgets</text>
+  <text class="txt" x="455" y="275" text-anchor="end">592 items</text>
+  <rect x="472" y="265" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="265" width="230.50" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="275" text-anchor="end"> 76.83%</text>
+  <text class="lbl" x="28" y="303">D2C</text>
+  <text class="txt" x="88" y="303">DMM handle and service ABI</text>
+  <text class="txt" x="455" y="303" text-anchor="end">4 items</text>
+  <rect x="472" y="293" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="293" width="300.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="303" text-anchor="end">100.00%</text>
+  <text class="lbl" x="28" y="331">D9R</text>
+  <text class="txt" x="88" y="331">Residue: av-cam.bin outside DMM/IDT</text>
+  <text class="txt" x="455" y="331" text-anchor="end">1 items</text>
+  <rect x="472" y="321" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="321" width="300.00" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="331" text-anchor="end">100.00%</text>
+</svg>
