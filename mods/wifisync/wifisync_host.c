@@ -145,16 +145,18 @@ static int host_power(void *ctx, uint32_t state) {
  * while the camera goes to sleep (srv.suspending). */
 static int host_should_stop(void *ctx) { (void)ctx; return (g_stop || g_suspended) ? 1 : 0; }
 
-/* ---- a fake camera clock (--fake-clock ok|refuse|fail) ----
+/* ---- a fake camera clock (--fake-clock ok|refuse|fail|readfail) ----
  * Without the flag the platform has no clock: /status camera_time null, POST
  * /clock 501. ok: a fixed time that a set replaces; refuse: every set is
  * refused as the clock unit refuses (400 clock_refused); fail: every set fails
- * with the camera's result word -3 (502). */
-static int g_fake_clock;                       /* 0 none, 1 ok, 2 refuse, 3 fail */
+ * with the camera's result word -3 (502); readfail: every read fails with the
+ * clock unit's WS_CAMCLK_E_SEND (6), as the mod's platform_clock_get gives it. */
+static int g_fake_clock;                       /* 0 none, 1 ok, 2 refuse, 3 fail, 4 readfail */
 static ws_camclk_time g_clock_now = { 2026, 12, 14, 15, 29, 0, 0, -420, 0, 0 };
 
 static int host_clock_get(void *ctx, ws_camclk_time *out) {
     (void)ctx;
+    if (g_fake_clock == 4) return (int)WS_CAMCLK_E_SEND;
     *out = g_clock_now;
     return 0;
 }
@@ -621,8 +623,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fake-clock") && i + 1 < argc) {
             const char *m = argv[++i];
-            g_fake_clock = !strcmp(m, "ok") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "fail") ? 3 : -1;
-            if (g_fake_clock < 0) { fprintf(stderr, "--fake-clock ok|refuse|fail\n"); return 2; }
+            g_fake_clock = !strcmp(m, "ok") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "fail") ? 3
+                         : !strcmp(m, "readfail") ? 4 : -1;
+            if (g_fake_clock < 0) { fprintf(stderr, "--fake-clock ok|refuse|fail|readfail\n"); return 2; }
         }
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
@@ -648,7 +651,7 @@ int main(int argc, char **argv) {
                             " [--first N] [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
                             " [--cfg FILE [--print-cfg]] [--emu-read-us-per-kib N] [--emu-yield-us N]"
                             " [--sndbuf BYTES] [--cat-entry-ms N] [--scan-ms MS] [--watch-every MS]"
-                            " [--fake-clock ok|refuse|fail]\n", argv[0]);
+                            " [--fake-clock ok|refuse|fail|readfail]\n", argv[0]);
             return 2;
         }
     }

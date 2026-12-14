@@ -179,7 +179,8 @@ typedef struct ws_platform {
     int (*isp_reset)(void *ctx);
     /* Optional: the camera's own clock (udate, wifisync_camclk.h). NULL: /status
      * reports camera_time null and POST /clock answers 501.
-     * clock_get: 0 and *out filled, or non-zero when the read failed.
+     * clock_get: 0 and *out filled, or non-zero when the read failed (the
+     * value goes in the "clock_get_fail" log line: the mod gives WS_CAMCLK_E_*).
      * clock_set: send t (local time, state 0, area state 0) with `mode`, then the
      * backup sync, and return 0; -1 when the clock unit refused t or mode (nothing
      * sent); any other value is a failure, with *result the send's return or the
@@ -523,6 +524,8 @@ typedef struct ws_server {
     ws_trust_status ident;           /* set by the adapter: body identity, trust, run mode */
     ws_resolver_status rsv;          /* set by the adapter: what the resolver found and how it was used */
     char        active_ip[20];
+    uint32_t    clock_said;          /* 1 once this ON logged a clock read's "clock_get_start":
+                                      * /status logs it only for the first read (clock_read) */
 } ws_server;
 
 /* ---- initialisation ---------------------------------------------------- */

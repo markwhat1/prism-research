@@ -2449,11 +2449,13 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
     return 0;
 }
 
-/* The camera clock over the functions found at ON (wifisync_camclk.c). */
+/* The camera clock over the functions found at ON (wifisync_camclk.c). 0
+ * read; otherwise the clock unit's reason (WS_CAMCLK_E_*), which the core
+ * logs as "clock_get_fail <why>". */
 static int platform_clock_get(void *ctx, ws_camclk_time *out) {
     (void)ctx;
-    if (WS_STATE->camclk.why || !WS_STATE->camclk.send) return -1;
-    return ws_camclk_get((ws_camclk_send_fn)(uintptr_t)WS_STATE->camclk.send, out, 0) == WS_CAMCLK_OK ? 0 : 1;
+    if (WS_STATE->camclk.why || !WS_STATE->camclk.send) return (int)WS_CAMCLK_E_NOT_FOUND;
+    return (int)ws_camclk_get((ws_camclk_send_fn)(uintptr_t)WS_STATE->camclk.send, out, 0);
 }
 
 /* 0 set; -1 the clock unit refused t or mode (nothing sent); 1 the send or

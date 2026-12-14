@@ -2891,7 +2891,8 @@ static void t_universal(void) {
         g_clock_send_rc = -0x3fd;
         set = WS_STATE->srv.plat.clock_set(0, &t, WS_CAMCLK_MODE_MENU, &result);
         got = WS_STATE->srv.plat.clock_get(0, &back);
-        chk("uni_clock_send_failed", set == 1 && result == -0x3fd && got != 0 && g_clock_syncs == 1u);
+        chk("uni_clock_send_failed", set == 1 && result == -0x3fd && got == (int)WS_CAMCLK_E_SEND &&
+                                     g_clock_syncs == 1u);
         g_clock_send_rc = 0;
     }
     watcher_off();

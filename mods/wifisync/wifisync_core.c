@@ -1557,12 +1557,24 @@ static void buf_put_iso(ws_buf *b, const ws_camclk_time *t) {
     buf_put2(b, t->second);
 }
 
-/* Reads the clock through the platform (one udate message), with a log line
- * before the call so a call that never returns shows in the log. 0 when read. */
-static int clock_read(ws_server *s, ws_camclk_time *t) {
+/* Reads the clock through the platform (one udate message). 0 when read.
+ * "clock_get_start" goes in the log before the call, so a call that never
+ * returns shows there: on every call when `every` (POST /clock's read-back),
+ * otherwise (/status) only on the first read of this ON, so a client that
+ * polls /status does not fill wifisync.log with it (a later /status that
+ * hangs still shows as "req status" with no "req_end"). A failed read always
+ * logs "clock_get_fail" with the platform's code. */
+static int clock_read(ws_server *s, ws_camclk_time *t, int every) {
+    int rc;
     if (!s->plat.clock_get) return -1;
-    cb_log(s, "clock_get_start", 0);
-    return s->plat.clock_get(s->plat.ctx, t) ? -1 : 0;
+    if (every || !s->clock_said) cb_log(s, "clock_get_start", 0);
+    s->clock_said = 1u;
+    rc = s->plat.clock_get(s->plat.ctx, t);
+    if (rc != 0) {
+        cb_log(s, "clock_get_fail", (uint32_t)rc);
+        return -1;
+    }
+    return 0;
 }
 
 /* The three clock keys of /status and of POST /clock's answer, each null when
@@ -1688,7 +1700,7 @@ static int send_status(ws_server *s, ws_conn *c) {
         ws_camclk_time t;
         int rc;
         ws_memset(&t, 0, sizeof(t));
-        rc = clock_read(s, &t);
+        rc = clock_read(s, &t, 0);
         buf_putc(w, ',');
         buf_put_clock(w, rc, &t);
         buf_puts(w, ",\"clock_set\":");
@@ -3751,7 +3763,7 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 502, "Bad Gateway", out);
         }
         ws_memset(&t, 0, sizeof(t));
-        rc = clock_read(s, &t);
+        rc = clock_read(s, &t, 1);
         buf_putc(&o, '{');
         buf_put_clock(&o, rc, &t);
         buf_putc(&o, '}');

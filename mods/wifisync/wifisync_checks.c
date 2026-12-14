@@ -4235,6 +4235,89 @@ static void run_isp_checks(void) {
     chk("cfg_isp_write_last_wins", c.isp_write == 0u);
 }
 
+/* ---- The camera clock's log lines: /status polls do not fill the log ---- */
+static uint32_t g_clk_reads;
+static int g_clk_get_rc;
+static int fake_clock_get(void *ctx, ws_camclk_time *out) {
+    (void)ctx;
+    g_clk_reads++;
+    ws_memset(out, 0, sizeof(*out));
+    out->year = 2026; out->month = 12; out->day = 14; out->hour = 15; out->minute = 29;
+    out->tz_min = -420;
+    return g_clk_get_rc;
+}
+static int fake_clock_set(void *ctx, const ws_camclk_time *t, uint32_t mode, int32_t *result) {
+    (void)ctx; (void)t; (void)mode;
+    *result = 0;
+    return 0;
+}
+
+/* One request with the captured log lines cleared first. */
+static void clock_req(const char *req) {
+    g_cap_n = 0;
+    (void)isp_req(req);
+}
+
+/* A captured line named msg, whatever its value. */
+static int logged_any(const char *msg) {
+    uint32_t k;
+    for (k = 0; k < CAP_LINES && k < g_cap_n; k++)
+        if (ws_streq(g_cap[k].msg, msg)) return 1;
+    return 0;
+}
+
+static void run_clock_log_checks(void) {
+    static const char status[] = "GET /status HTTP/1.1\r\n\r\n";
+    static const char set[] = "POST /clock HTTP/1.1\r\nContent-Length: 54\r\n\r\n"
+                              "{\"time\":\"2027-01-02T03:04:05\",\"tz_min\":60,\"dst_min\":0}";
+    uint32_t quiet = 0, k;
+    reset_all();
+    g_srv.plat.clock_get = fake_clock_get;
+    g_srv.plat.clock_set = fake_clock_set;
+    g_clk_reads = 0;
+    g_clk_get_rc = 0;
+
+    /* The first /status of an ON logs the read; the next ones read the clock
+     * each time but add no clock line. */
+    clock_req(status);
+    chk("clock_log_first_status_read", contains(g_conn.resp, "\"camera_time\":\"2026-12-14T15:29:00\"") &&
+                                       logged("clock_get_start", 0) && logged("req status 0", 0) &&
+                                       g_clk_reads == 1u);
+    for (k = 0; k < 5u; k++) {
+        clock_req(status);
+        quiet += !logged_any("clock_get_start") && !logged_any("clock_get_fail") && logged("req status 0", 0);
+    }
+    chk("clock_log_status_polls_add_no_lines", quiet == 5u && g_clk_reads == 6u);
+
+    /* A failed read logs on every poll, with the platform's code, and
+     * camera_time goes null. */
+    g_clk_get_rc = 6;
+    clock_req(status);
+    chk("clock_log_failed_read_logs", contains(g_conn.resp, "\"camera_time\":null") &&
+                                      logged("clock_get_fail", 6u) && !logged_any("clock_get_start"));
+    clock_req(status);
+    chk("clock_log_failed_read_logs_again", logged("clock_get_fail", 6u) && g_clk_reads == 8u);
+    g_clk_get_rc = 0;
+    clock_req(status);
+    chk("clock_log_good_read_quiet_again", !logged_any("clock_get_start") && !logged_any("clock_get_fail"));
+
+    /* POST /clock logs its read-back on every call. */
+    g_srv.cfg.clock_set = 1u;
+    clock_req(set);
+    chk("clock_log_post_every_call", contains(g_conn.resp, "HTTP/1.1 200 ") && logged("clock_set_start", 0) &&
+                                     logged("clock_set_rc", 0) && logged("clock_get_start", 0));
+    clock_req(set);
+    chk("clock_log_post_every_call_again", logged("clock_set_start", 0) && logged("clock_get_start", 0));
+
+    /* A new ON (ws_init) logs the first read again. */
+    reset_all();
+    g_srv.plat.clock_get = fake_clock_get;
+    clock_req(status);
+    chk("clock_log_first_read_after_new_on", logged("clock_get_start", 0));
+    clock_req(status);
+    chk("clock_log_quiet_after_new_on", !logged_any("clock_get_start"));
+}
+
 int ws_run_checks(void);
 
 int ws_run_checks(void) {
@@ -4401,6 +4484,7 @@ int ws_run_checks(void) {
     chk("http_setup_one_pending", ws_queue_pending(&g_srv) == 1u);
     run_protocol_checks();
     run_isp_checks();
+    run_clock_log_checks();
 
     /* ---- power machine ---- */
     reset_all();

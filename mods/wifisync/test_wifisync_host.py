@@ -1467,6 +1467,51 @@ def run_clock(server_exe: Path) -> None:
         finally:
             stop(proc)
 
+    # The log: /status logs the clock read once per ON, a failed read every
+    # time, POST /clock's read-back on every call. Each server writes its own
+    # file (host_log: "wifisync: <msg> <value>"), so the counts are exact.
+    def log_lines(path: Path, msg: str, value: int | None = None) -> int:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if value is not None:
+            return lines.count(f"wifisync: {msg} {value}")
+        return sum(1 for line in lines if line.startswith(f"wifisync: {msg} "))
+
+    quiet_log = OUT / "server-clock-log-ok.log"
+    with open(quiet_log, "w", encoding="utf-8") as log:
+        proc = start(on, "ok", log)
+        try:
+            for _ in range(5):
+                _get(proc.port, "/status")
+            posts = [_post_raw(proc.port, "/clock", good)[0] for _ in range(2)]
+        finally:
+            stop(proc)
+    polls = log_lines(quiet_log, "req status")
+    starts = log_lines(quiet_log, "clock_get_start")
+    check(
+        "clock_log_status_polls_add_no_lines",
+        polls >= 6
+        and starts == 1 + posts.count(200)
+        and posts == [200, 200]
+        and log_lines(quiet_log, "clock_get_fail") == 0,
+        f"req status {polls}, clock_get_start {starts}, posts {posts}",
+    )
+    fail_log = OUT / "server-clock-log-readfail.log"
+    with open(fail_log, "w", encoding="utf-8") as log:
+        proc = start(off, "readfail", log)
+        try:
+            sts = [json.loads(_get(proc.port, "/status")[2]) for _ in range(3)]
+        finally:
+            stop(proc)
+    polls = log_lines(fail_log, "req status")
+    fails = log_lines(fail_log, "clock_get_fail", 6)
+    check(
+        "clock_log_failed_read_logs_every_time",
+        polls >= 4
+        and fails == polls
+        and all(st.get("camera_time", 0) is None for st in sts),
+        f"req status {polls}, clock_get_fail 6 {fails}, {sts[-1]!r}",
+    )
+
 
 def run_growing(server_exe: Path) -> None:
     """A photo fetched while the camera is still writing it: the copy the
