@@ -145,6 +145,32 @@ static int host_power(void *ctx, uint32_t state) {
  * while the camera goes to sleep (srv.suspending). */
 static int host_should_stop(void *ctx) { (void)ctx; return (g_stop || g_suspended) ? 1 : 0; }
 
+/* ---- a fake camera clock (--fake-clock ok|refuse|fail) ----
+ * Without the flag the platform has no clock: /status camera_time null, POST
+ * /clock 501. ok: a fixed time that a set replaces; refuse: every set is
+ * refused as the clock unit refuses (400 clock_refused); fail: every set fails
+ * with the camera's result word -3 (502). */
+static int g_fake_clock;                       /* 0 none, 1 ok, 2 refuse, 3 fail */
+static ws_camclk_time g_clock_now = { 2026, 12, 14, 15, 29, 0, 0, -420, 0, 0 };
+
+static int host_clock_get(void *ctx, ws_camclk_time *out) {
+    (void)ctx;
+    *out = g_clock_now;
+    return 0;
+}
+
+static int host_clock_set(void *ctx, const ws_camclk_time *t, uint32_t mode, int32_t *result) {
+    (void)ctx;
+    *result = 0;
+    fprintf(stderr, "wifisync: fake clock set mode=%u\n", (unsigned)mode);
+    if (g_fake_clock == 2 || (mode != 1u && mode != 2u)) return -1;
+    if (g_fake_clock == 3) { *result = -3; return 1; }
+    g_clock_now = *t;
+    g_clock_now.state = 0;
+    g_clock_now.area_state = 0;
+    return 0;
+}
+
 /* ---- sockets ---- */
 
 typedef struct sock_conn {
@@ -545,11 +571,12 @@ static int load_cfg_file(const char *path) {
 static void print_cfg(void) {
     printf("folder=%d dcim_dir=%s ssid=%s psk=%s channel=%u width=%u idle_sec=%u standby=%u "
            "first_index=%u min_jpg=%u min_arw=%u camera_id=%08x capture_hook=%s allow_untested=%u "
-           "resolver=%s pin_read=%s ble_prov=%u\n",
+           "resolver=%s pin_read=%s ble_prov=%u clock_set=%s clock_mode=%u\n",
            g_cfg_folder, g_cfg.dcim_dir, g_cfg.ssid, g_cfg.psk, g_cfg.channel, g_cfg.width,
            g_cfg.idle_sec, g_cfg.standby_mode, g_cfg.first_index, g_cfg.min_jpg, g_cfg.min_arw,
            g_cfg.camera_id, g_cfg.capture_hook_off ? "off" : "on", g_cfg.allow_untested,
-           g_cfg.resolver_decide ? "decide" : "shadow", g_cfg.pin_read_off ? "off" : "on", g_cfg.ble_prov);
+           g_cfg.resolver_decide ? "decide" : "shadow", g_cfg.pin_read_off ? "off" : "on", g_cfg.ble_prov,
+           g_cfg.clock_set ? "on" : "off", g_cfg.clock_mode);
 }
 
 static void defaults(void) {
@@ -566,6 +593,7 @@ static void defaults(void) {
     g_cfg.channel = 36;
     g_cfg.width = 80;
     g_cfg.camera_id = 0xA6400001u;
+    g_cfg.clock_mode = 1;            /* as the mod's cfg_defaults */
 }
 
 int main(int argc, char **argv) {
@@ -591,6 +619,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--scan-ms") && i + 1 < argc) g_scan_ms = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--watch-every") && i + 1 < argc) watch_every = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fake-clock") && i + 1 < argc) {
+            const char *m = argv[++i];
+            g_fake_clock = !strcmp(m, "ok") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "fail") ? 3 : -1;
+            if (g_fake_clock < 0) { fprintf(stderr, "--fake-clock ok|refuse|fail\n"); return 2; }
+        }
         else if (!strcmp(argv[i], "--duration") && i + 1 < argc) duration = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_cfg.idle_sec = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc) g_cfg.first_index = (uint32_t)atoi(argv[++i]);
@@ -614,7 +647,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: %s --root DIR | --card DIR | --dcim DIR [--port N] [--duration S] [--idle S]"
                             " [--first N] [--forward N] [--camera-cfg] [--no-crc-step] [--state-dir DIR]"
                             " [--cfg FILE [--print-cfg]] [--emu-read-us-per-kib N] [--emu-yield-us N]"
-                            " [--sndbuf BYTES] [--cat-entry-ms N] [--scan-ms MS] [--watch-every MS]\n", argv[0]);
+                            " [--sndbuf BYTES] [--cat-entry-ms N] [--scan-ms MS] [--watch-every MS]"
+                            " [--fake-clock ok|refuse|fail]\n", argv[0]);
             return 2;
         }
     }
@@ -635,6 +669,7 @@ int main(int argc, char **argv) {
     plat.ctx = 0; plat.now_ms = host_now; plat.log = host_log; plat.set_power = host_power;
     plat.should_stop = host_should_stop;
     if (g_emu_yield_us) plat.yield = host_yield;
+    if (g_fake_clock) { plat.clock_get = host_clock_get; plat.clock_set = host_clock_set; }
     ws_init(&g_srv, &g_cfg, &fs, &plat, g_io, sizeof(g_io));
     snprintf(g_srv.fw, sizeof(g_srv.fw), "host-ref");
     if (g_card[0]) {                       /* the card catalog: /catalog, /cpreview, /cfile, /cinfo */
