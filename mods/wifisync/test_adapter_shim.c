@@ -53,17 +53,20 @@ static ws_camera_profile shim_profiles[2];
  * tests/test_wifisync_resolver.py and mods/wifisync/test_resolver_unicorn.py. */
 #define WS_FOUND_STUB 1
 #include "wifisync_pin.h"
+#include "wifisync_camclk.h"
 struct ws_found;
 static void shim_found_images(struct ws_found *f);
 static void shim_found_fsys(struct ws_found *f);
 static void shim_found_conput(struct ws_found *f, const uint8_t *jump);
 static void shim_found_suspend(struct ws_found *f);
 static void shim_found_pin(struct ws_found *f, ws_pin_camera *cam);
+static void shim_found_clock(struct ws_found *f, ws_camclk_fns *out);
 #define WS_FOUND_IMAGES(f)     shim_found_images(f)
 #define WS_FOUND_FSYS(f)       shim_found_fsys(f)
 #define WS_FOUND_CONPUT(f, j)  shim_found_conput(f, j)
 #define WS_FOUND_SUSPEND(f)    shim_found_suspend(f)
 #define WS_FOUND_PIN(f, cam)   shim_found_pin(f, cam)
+#define WS_FOUND_CLOCK(f, out) shim_found_clock(f, out)
 /* Sony's drive table (g_fsys) for sd_drive(): the shim's own copy, with the
  * SD card (/dev/mmca) on A: unless a check mounts something else. */
 static const volatile uint8_t *shim_sd_table(uint32_t *addr, uint32_t *len);
@@ -116,6 +119,10 @@ static void (*g_rs_tweak)(struct ws_found *f, int stage);
 static void (*g_pin_tweak)(ws_pin_camera *cam);
 static int g_rs_own;            /* 1: the resolver sees the shim's camera even without a profile */
 static uint32_t g_pin_reads;    /* Backup_read_4Byte stand-in calls (one per ON at most) */
+static int g_clock_absent;      /* 1: the stand-in resolver does not find the clock functions */
+static uint32_t g_clock_sends, g_clock_syncs, g_clock_sync_id;
+static int32_t g_clock_send_rc; /* the stand-in osal_snd_sync_direct's return */
+static uint8_t g_udate[WS_CAMCLK_MSG_LEN];   /* the stand-in udate's records (+20..+39) */
 
 static int ff_open(const char *path, uint32_t *handle, int flags);
 static int ff_read(int h, void *buf, int32_t len);
@@ -204,6 +211,47 @@ static void shim_found_pin(struct ws_found *f, ws_pin_camera *cam) {
     cam->raw_bit = 18u;
     (void)ws_pin_derive(cam->raw_group, cam->raw_bit, &cam->v);
     if (g_pin_tweak) g_pin_tweak(cam);
+}
+
+/* A stand-in udate behind osal_snd_sync_direct: cmd 2 copies its records out,
+ * cmd 0 copies the message's records in. */
+static int32_t shim_udate_send(uint32_t queue, void *msg) {
+    uint8_t *m = (uint8_t *)msg;
+    int16_t cmd;
+    g_clock_sends++;
+    if (g_clock_send_rc) return g_clock_send_rc;
+    if (queue != WS_CAMCLK_QUEUE || m[0] != WS_CAMCLK_MSG_LEN) return -0x400;
+    memcpy(&cmd, m + WS_CAMCLK_OFF_CMD, 2);
+    if (cmd == WS_CAMCLK_CMD_GET) memcpy(m + WS_CAMCLK_OFF_DATE, g_udate + WS_CAMCLK_OFF_DATE, 20);
+    else if (cmd == WS_CAMCLK_CMD_SET) memcpy(g_udate + WS_CAMCLK_OFF_DATE, m + WS_CAMCLK_OFF_DATE, 20);
+    m[WS_CAMCLK_OFF_RESULT] = m[WS_CAMCLK_OFF_RESULT + 1u] = 0;
+    return 0;
+}
+
+static int32_t shim_udate_sync(uint32_t id) {
+    g_clock_syncs++;
+    g_clock_sync_id = id;
+    return 0;
+}
+
+static void shim_found_clock(struct ws_found *f, ws_camclk_fns *out) {
+    (void)f;
+    memset(out, 0, sizeof(*out));
+    if (g_clock_absent) { out->why = WS_CAMCLK_E_NOT_FOUND; return; }
+    out->send = (uint32_t)(uintptr_t)shim_udate_send;
+    out->sync = (uint32_t)(uintptr_t)shim_udate_sync;
+}
+
+static void shim_udate_reset(void) {
+    ws_camclk_time t;
+    memset(&t, 0, sizeof(t));
+    t.year = 2026; t.month = 12; t.day = 14; t.hour = 15; t.minute = 29; t.second = 0;
+    t.tz_min = -420; t.dst_min = 0;
+    memset(g_udate, 0, sizeof(g_udate));
+    (void)ws_camclk_encode_set(&t, WS_CAMCLK_MODE_MENU, g_udate);
+    g_clock_absent = 0;
+    g_clock_sends = g_clock_syncs = g_clock_sync_id = 0;
+    g_clock_send_rc = 0;
 }
 
 static const char k_im_fn[0x5C] =
@@ -510,6 +558,7 @@ static void fresh(void) {
     g_rs_own = 0;
     g_pin_reads = 0;
     g_pin_ms = 0;
+    shim_udate_reset();
     ws_tramp_words[0] = ws_tramp_words[1] = 0;
     shim_file_put("/usr/share/network/nvram/high/bcm4339_H_14.txt", "boardtype=0x0646\n");
 }
@@ -2815,9 +2864,46 @@ static void t_universal(void) {
         !strcmp(WS_STATE->srv.ident.trust, "camera") && !strcmp(WS_STATE->srv.ident.mode, "hooks") &&
         WS_STATE->srv.ident.body_code == 38111u &&
         WS_STATE->srv.rsv.differs == 0u);
+    {
+        /* The camera clock found at ON: the platform calls go through the
+         * clock unit to the functions found (one send each, a sync after the
+         * set), and nothing was called at ON itself. */
+        ws_camclk_time t, back;
+        int32_t result = 7;
+        uint32_t sends_on = g_clock_sends;
+        int got, set, refused;
+        memset(&back, 0, sizeof(back));
+        got = WS_STATE->srv.plat.clock_get ? WS_STATE->srv.plat.clock_get(0, &back) : 99;
+        chk("uni_clock_found_get", log_is("rs_clock", WS_CAMCLK_OK) && sends_on == 0u && got == 0 &&
+                                   g_clock_sends == 1u && back.year == 2026u && back.month == 12u &&
+                                   back.hour == 15u && back.tz_min == -420 && back.state == 0u &&
+                                   WS_STATE->srv.cfg.clock_mode == WS_CAMCLK_MODE_MENU);
+        t = back;
+        t.year = 2027; t.minute = 5;
+        set = WS_STATE->srv.plat.clock_set ? WS_STATE->srv.plat.clock_set(0, &t, WS_CAMCLK_MODE_MENU, &result) : 99;
+        memset(&back, 0, sizeof(back));
+        (void)WS_STATE->srv.plat.clock_get(0, &back);
+        chk("uni_clock_set_then_sync", set == 0 && result == 0 && g_clock_sends == 3u && g_clock_syncs == 1u &&
+                                       g_clock_sync_id == WS_CAMCLK_SYNC_ID && back.year == 2027u &&
+                                       back.minute == 5u);
+        refused = WS_STATE->srv.plat.clock_set(0, &t, 3u, &result);
+        chk("uni_clock_bad_mode_refused", refused == -1 && g_clock_sends == 3u && g_clock_syncs == 1u);
+        g_clock_send_rc = -0x3fd;
+        set = WS_STATE->srv.plat.clock_set(0, &t, WS_CAMCLK_MODE_MENU, &result);
+        got = WS_STATE->srv.plat.clock_get(0, &back);
+        chk("uni_clock_send_failed", set == 1 && result == -0x3fd && got != 0 && g_clock_syncs == 1u);
+        g_clock_send_rc = 0;
+    }
     watcher_off();
     chk("uni_shadow_off_restores", shim_log_has("capture_hook_removed") && site_is_orig() &&
                                    shim_got[0] == GOT_PLT0 && shim_got[1] == GOT_PLT0);
+    /* The clock functions not found: ON goes on, both callbacks stay off. */
+    profile_fresh(); chosen_then_fake_fsys(); g_clock_absent = 1; watcher_on(0);
+    chk("uni_clock_not_found_off", shim_log_has("mod_active") && log_is("rs_clock", WS_CAMCLK_E_NOT_FOUND) &&
+                                   WS_STATE->srv.plat.clock_get == 0 && WS_STATE->srv.plat.clock_set == 0 &&
+                                   g_clock_sends == 0u);
+    watcher_off();
+    g_clock_absent = 0;
 
     /* resolver=shadow, one finding differs: ON refused, nothing written; the
      * pin is not asked for when the addresses already differ. */

@@ -59,6 +59,7 @@
 #include "wifisync_trampoline.h"
 #include "wifisync_trust.h"
 #include "wifisync_pin_rs.h"
+#include "wifisync_camclk_rs.h"
 
 /* ------------------------------------------------------------ camera profiles */
 
@@ -424,7 +425,8 @@ extern uint32_t __smod_bss[] __attribute__((visibility("hidden")));
 #define WS_IMG_FSYS    1u
 #define WS_IMG_IM      2u
 #define WS_IMG_BACKUP  3u
-#define WS_IMG_COUNT   4u
+#define WS_IMG_OSAL    4u      /* libosal_uipc.so: the camera clock's send */
+#define WS_IMG_COUNT   5u
 
 struct ws_mod_state {
     uint32_t   magic;
@@ -559,11 +561,13 @@ struct ws_mod_state {
     ws_pin_value pin_cfg;           /* wl_reg_on= of wifisync.cfg */
     ws_pin_camera pin_cam;          /* the pin as the camera gave it */
     ws_pin_decision pin;            /* the pin decided at ON */
+    ws_camclk_fns camclk;           /* the camera clock's functions found at ON (why 0: usable) */
     ws_identity ident;              /* /version.txt and /proc/version */
     ws_trust_decision trust;
     ws_resolver_status rsv;         /* copied into srv.rsv after ws_init */
     struct ws_found {               /* the resolver at ON (kept here, off the menu thread's stack) */
-        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf, libbackup.so */
+        rs_image   img[WS_IMG_COUNT];   /* WS_IMG_*: libmpr.so, libInfraFsys.so, im.elf, libbackup.so,
+                                         * libosal_uipc.so */
         uint32_t   open_rc[WS_IMG_COUNT];   /* RS_OK, or why that image could not be read */
         uint32_t   libc_lo, libc_hi;   /* libc's executable mapping (bound GOT words point there) */
         uint32_t   pthread_lo, pthread_hi;   /* libpthread's: its cancellable open and close too */
@@ -2443,6 +2447,29 @@ static int platform_isp_apply(void *ctx, const char *body, uint32_t len) {
         sc3(SYS_close, fd, 0, 0);
     }
     return 0;
+}
+
+/* The camera clock over the functions found at ON (wifisync_camclk.c). */
+static int platform_clock_get(void *ctx, ws_camclk_time *out) {
+    (void)ctx;
+    if (WS_STATE->camclk.why || !WS_STATE->camclk.send) return -1;
+    return ws_camclk_get((ws_camclk_send_fn)(uintptr_t)WS_STATE->camclk.send, out, 0) == WS_CAMCLK_OK ? 0 : 1;
+}
+
+/* 0 set; -1 the clock unit refused t or mode (nothing sent); 1 the send or
+ * the camera failed, *result its return or the camera's result word. */
+static int platform_clock_set(void *ctx, const ws_camclk_time *t, uint32_t mode, int32_t *result) {
+    ws_camclk_io io;
+    uint32_t why;
+    (void)ctx;
+    *result = 0;
+    if (WS_STATE->camclk.why || !WS_STATE->camclk.send) return -1;
+    why = ws_camclk_set((ws_camclk_send_fn)(uintptr_t)WS_STATE->camclk.send,
+                        (ws_camclk_sync_fn)(uintptr_t)WS_STATE->camclk.sync, t, mode, &io);
+    if (why == WS_CAMCLK_OK) return 0;
+    if (why == WS_CAMCLK_E_SEND) { *result = io.send_rc; return 1; }
+    if (why == WS_CAMCLK_E_RESULT) { *result = io.result; return 1; }
+    return -1;
 }
 
 static int platform_isp_reset(void *ctx) {
@@ -4551,6 +4578,7 @@ static void cfg_defaults(ws_config *c) {
     c->channel = 36;
     c->width = 80;
     c->camera_id = 0xA6400000u;
+    c->clock_mode = WS_CAMCLK_MODE_MENU;
 }
 
 static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
@@ -4824,6 +4852,8 @@ static void maps_feed(struct ws_found *f, const char *line, uint32_t n, char *im
     if (rc && !f->open_rc[WS_IMG_FSYS]) f->open_rc[WS_IMG_FSYS] = rc;
     rc = rs_maps_line(&f->img[WS_IMG_BACKUP], line, n, WS_PIN_LIB_PATH);
     if (rc && !f->open_rc[WS_IMG_BACKUP]) f->open_rc[WS_IMG_BACKUP] = rc;
+    rc = rs_maps_line(&f->img[WS_IMG_OSAL], line, n, WS_CAMCLK_OSAL_PATH);
+    if (rc && !f->open_rc[WS_IMG_OSAL]) f->open_rc[WS_IMG_OSAL] = rc;
     if (*im_len) {
         rc = rs_maps_line(&f->img[WS_IMG_IM], line, n, im);
         if (rc && !f->open_rc[WS_IMG_IM]) f->open_rc[WS_IMG_IM] = rc;
@@ -4940,6 +4970,14 @@ static __attribute__((noinline)) void found_suspend(struct ws_found *f) {
 static __attribute__((noinline)) void found_pin(struct ws_found *f, ws_pin_camera *cam) {
     (void)ws_pin_rs_read(&f->img[WS_IMG_BACKUP], f->open_rc[WS_IMG_BACKUP], cam, pin_log_cb, 0);
 }
+
+/* The camera clock: osal_snd_sync_direct in libosal_uipc.so and
+ * Backup_sync_subsystem in libbackup.so, by name, size and hash. Calls
+ * nothing on the camera; the worker calls them later, per request. */
+static __attribute__((noinline)) void found_clock(struct ws_found *f, ws_camclk_fns *out) {
+    (void)ws_camclk_rs_find(&f->img[WS_IMG_OSAL], f->open_rc[WS_IMG_OSAL],
+                            &f->img[WS_IMG_BACKUP], f->open_rc[WS_IMG_BACKUP], out);
+}
 #endif /* WS_FOUND_STUB */
 
 #ifndef WS_FOUND_IMAGES                 /* the host shim stands in for the running camera */
@@ -4948,6 +4986,7 @@ static __attribute__((noinline)) void found_pin(struct ws_found *f, ws_pin_camer
 #define WS_FOUND_CONPUT(f, j)  found_conput(f, j)
 #define WS_FOUND_SUSPEND(f)    found_suspend(f)
 #define WS_FOUND_PIN(f, cam)   found_pin(f, cam)
+#define WS_FOUND_CLOCK(f, out) found_clock(f, out)
 #endif
 
 /* /version.txt and /proc/version, read once at ON. */
@@ -5014,10 +5053,12 @@ static __attribute__((noinline)) void found_log(const struct ws_found *f) {
     platform_log("rs_lib_fsys", f->open_rc[WS_IMG_FSYS]);
     platform_log("rs_im_elf", f->open_rc[WS_IMG_IM]);
     platform_log("rs_lib_backup", f->open_rc[WS_IMG_BACKUP]);
+    platform_log("rs_lib_osal", f->open_rc[WS_IMG_OSAL]);
     platform_log("dyn_form_mpr", f->img[WS_IMG_MPR].dyn_form);
     platform_log("dyn_form_fsys", f->img[WS_IMG_FSYS].dyn_form);
     platform_log("dyn_form_im", f->img[WS_IMG_IM].dyn_form);
     platform_log("dyn_form_backup", f->img[WS_IMG_BACKUP].dyn_form);
+    platform_log("dyn_form_osal", f->img[WS_IMG_OSAL].dyn_form);
     platform_log("rs_libc", f->libc_lo ? 1u : 0u);
     platform_log("rs_libpthread", f->pthread_lo ? 1u : 0u);
     platform_log("rs_fsys", f->fsys_rc);
@@ -5185,6 +5226,11 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         ws_pin_log(&WS_STATE->pin_cam, &WS_STATE->pin_cfg, &prof, &WS_STATE->pin, platform_log_cb, 0);
         if (prof_pin && WS_STATE->pin.shadow == WS_PIN_SHADOW_DIFFERS) differs |= WS_RSV_PIN;
     }
+    /* The camera clock (POST /clock, /status camera_time): found here,
+     * called only by the worker. Not found: both stay off (null and 501). */
+    WS_FOUND_CLOCK(f, &WS_STATE->camclk);
+    platform_log("rs_clock", WS_STATE->camclk.why);
+    if (WS_STATE->camclk.why) platform_log("rs_clock_lookup", WS_STATE->camclk.lookup_why);
     if (WS_STATE->pin_cam.v.why == WS_PIN_OK) found |= WS_RSV_PIN;
     if (WS_STATE->pin.why == WS_PIN_OK) resolved |= WS_RES_PIN;
     if (shadow && differs) {
@@ -5445,9 +5491,9 @@ __attribute__((used)) void ws_on(int on) {
     plat.isp_status = platform_isp_status;
     plat.isp_apply = platform_isp_apply;
     plat.isp_reset = platform_isp_reset;
-    /* TODO(clock-52): resolve the clock unit in on_prepare and set these. */
-    plat.clock_get = 0;
-    plat.clock_set = 0;
+    /* The camera clock only when ON found both functions (rs_clock 0). */
+    plat.clock_get = WS_STATE->camclk.why ? 0 : platform_clock_get;
+    plat.clock_set = WS_STATE->camclk.why ? 0 : platform_clock_set;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */
