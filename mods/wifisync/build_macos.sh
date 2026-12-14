@@ -55,7 +55,8 @@ common=(
 "$CC" "${common[@]}" -I"$MD" -I"$OUT" -c "$MD/wifisync_mod.c"  -o "$OUT/wifisync_mod.o"
 "$CC" "${common[@]}" -I"$MD" -c "$MD/wifisync_hook.S" -o "$OUT/wifisync_hook.o"
 
-UNITS=(wifisync_resolver wifisync_trampoline wifisync_trust wifisync_pin wifisync_pin_rs)
+UNITS=(wifisync_resolver wifisync_trampoline wifisync_trust wifisync_pin wifisync_pin_rs
+       wifisync_camclk wifisync_camclk_rs)
 for u in "${UNITS[@]}"; do
   "$CC" "${common[@]}" -I"$MD" -c "$MD/$u.c" -o "$OUT/$u.o"
 done

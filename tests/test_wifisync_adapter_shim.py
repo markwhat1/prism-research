@@ -8,6 +8,7 @@ runs its run_ap wrapper, worker loop, sockets, OFF and ON paths.
 Linux only (the adapter passes pointers as 32-bit ints: the shim is linked
 non-PIE and runs on a stack below 2 GiB); needs gcc. Skipped otherwise.
 """
+
 from __future__ import annotations
 
 import shutil
@@ -22,26 +23,68 @@ MOD = ROOT / "mods" / "wifisync"
 
 
 def build_and_run(out: Path) -> subprocess.CompletedProcess:
-    subprocess.run([sys.executable, "-m", "tools.research.wifisync_embed",
-                    "--out", str(out / "wifisync_ap_script.h")],
-                   cwd=ROOT, check=True, capture_output=True, timeout=60)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.research.wifisync_embed",
+            "--out",
+            str(out / "wifisync_ap_script.h"),
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
     exe = out / "adapter_shim"
-    subprocess.run([
-        "gcc", "-std=gnu11", "-O1", "-g", "-no-pie", "-fno-pie", "-Wall",
-        "-Wno-pointer-to-int-cast", "-Wno-int-to-pointer-cast", "-Wno-unused-function",
-        "-I", str(out), "-I", str(MOD),
-        str(MOD / "test_adapter_shim.c"), str(MOD / "test_adapter_shim_sys.c"),
-        str(MOD / "wifisync_core.c"),
-        # the universal mod's units (the shim stands in for the resolver's camera reads)
-        *(str(MOD / f"{u}.c") for u in ("wifisync_resolver", "wifisync_trampoline", "wifisync_trust",
-                                         "wifisync_pin", "wifisync_pin_rs")),
-        "-lpthread", "-o", str(exe),
-    ], check=True, capture_output=True, text=True, timeout=120)
+    subprocess.run(
+        [
+            "gcc",
+            "-std=gnu11",
+            "-O1",
+            "-g",
+            "-no-pie",
+            "-fno-pie",
+            "-Wall",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+            "-Wno-unused-function",
+            "-I",
+            str(out),
+            "-I",
+            str(MOD),
+            str(MOD / "test_adapter_shim.c"),
+            str(MOD / "test_adapter_shim_sys.c"),
+            str(MOD / "wifisync_core.c"),
+            # the universal mod's units (the shim stands in for the resolver's camera reads)
+            *(
+                str(MOD / f"{u}.c")
+                for u in (
+                    "wifisync_resolver",
+                    "wifisync_trampoline",
+                    "wifisync_trust",
+                    "wifisync_pin",
+                    "wifisync_pin_rs",
+                    "wifisync_camclk",
+                    "wifisync_camclk_rs",
+                )
+            ),
+            "-lpthread",
+            "-o",
+            str(exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"),
-                     "the adapter shim needs Linux and gcc")
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and shutil.which("gcc"),
+    "the adapter shim needs Linux and gcc",
+)
 class AdapterShimTest(unittest.TestCase):
     def test_adapter_shim(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wifisync-shim-") as tmp:
