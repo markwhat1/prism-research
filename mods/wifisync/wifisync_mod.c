@@ -5445,6 +5445,9 @@ __attribute__((used)) void ws_on(int on) {
     plat.isp_status = platform_isp_status;
     plat.isp_apply = platform_isp_apply;
     plat.isp_reset = platform_isp_reset;
+    /* TODO(clock-52): resolve the clock unit in on_prepare and set these. */
+    plat.clock_get = 0;
+    plat.clock_set = 0;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
     WS_STATE->srv.cat.ctx = 0;
     WS_STATE->srv.cat.list = fsys_cat_list;          /* the card catalog */

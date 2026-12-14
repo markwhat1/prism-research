@@ -13,6 +13,7 @@
 #define WIFISYNC_CORE_H
 
 #include <stdint.h>
+#include "wifisync_camclk.h"   /* ws_camclk_time only: the core links no clock code */
 
 #define WS_QUEUE_CAP        1024u
 #define WS_NAME_MAX         13u          /* "DSC01234.ARW" + NUL */
@@ -27,7 +28,7 @@
 #define WS_LOG_LINES        32u          /* RAM log ring served at /log */
 #define WS_LOG_MSG          24u          /* message bytes kept per line, NUL included */
 #define WS_REQ_DEADLINE_MS  10000u       /* a request's head and /ack body, in all */
-#define WS_STATUS_MAX       2560u        /* /status body buffer (on the worker's stack, 64 KiB) */
+#define WS_STATUS_MAX       2816u        /* /status body buffer (on the worker's stack, 64 KiB) */
 #define WS_STATUS_MARGIN    256u         /* room the widest /status must leave for new fields */
 #define WS_CFG_MAX          2048u        /* wifisync.cfg bytes read, NUL included */
 #define WS_CFG_MAX_LINES    2048u        /* lines ws_parse_cfg() looks at, at most */
@@ -176,6 +177,15 @@ typedef struct ws_platform {
     int (*isp_status)(void *ctx, char *json_out, uint32_t cap);
     int (*isp_apply)(void *ctx, const char *body, uint32_t len);
     int (*isp_reset)(void *ctx);
+    /* Optional: the camera's own clock (udate, wifisync_camclk.h). NULL: /status
+     * reports camera_time null and POST /clock answers 501.
+     * clock_get: 0 and *out filled, or non-zero when the read failed.
+     * clock_set: send t (local time, state 0, area state 0) with `mode`, then the
+     * backup sync, and return 0; -1 when the clock unit refused t or mode (nothing
+     * sent); any other value is a failure, with *result the send's return or the
+     * camera's result word. Both run on the worker thread. */
+    int (*clock_get)(void *ctx, ws_camclk_time *out);
+    int (*clock_set)(void *ctx, const ws_camclk_time *t, uint32_t mode, int32_t *result);
 } ws_platform;
 
 struct ws_config {
@@ -231,6 +241,13 @@ struct ws_config {
      * tables in RAM (through /dev/mem); 0 (default): both answer 403 and
      * write nothing. GET /isp/status only reads. Only "1" or "0" changes it. */
     uint8_t  isp_write;
+    /* 1: clock_set=on, POST /clock may set the camera's clock; 0 (default):
+     * it answers 403 and sends nothing. /status reads the clock either way.
+     * Only "on"/"1" or "off"/"0" changes it. */
+    uint8_t  clock_set;
+    /* The udate set mode POST /clock sends: 1 (default, inferred: the menu's
+     * set) or 2. 0 counts as 1. Only "1" or "2" changes it. */
+    uint8_t  clock_mode;
 };
 
 /* ---- card catalog: GET /catalog, /cpreview, /cfile, /cinfo ----------------

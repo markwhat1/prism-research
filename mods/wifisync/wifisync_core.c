@@ -1526,6 +1526,67 @@ static const char *capture_reason(const ws_server *s) {
     return "other";
 }
 
+/* ---- the camera's clock: /status fields and POST /clock ------------------ */
+
+static void buf_puti(ws_buf *b, int32_t v) {
+    if (v < 0) {
+        buf_putc(b, '-');
+        buf_putu(b, (uint32_t)(-(v + 1)) + 1u);
+    } else {
+        buf_putu(b, (uint32_t)v);
+    }
+}
+
+static void buf_put2(ws_buf *b, uint32_t v) {
+    if (v < 10u) buf_putc(b, '0');
+    buf_putu(b, v);
+}
+
+/* "YYYY-MM-DDTHH:MM:SS", the camera's local time. */
+static void buf_put_iso(ws_buf *b, const ws_camclk_time *t) {
+    buf_putu(b, t->year);
+    buf_putc(b, '-');
+    buf_put2(b, t->month);
+    buf_putc(b, '-');
+    buf_put2(b, t->day);
+    buf_putc(b, 'T');
+    buf_put2(b, t->hour);
+    buf_putc(b, ':');
+    buf_put2(b, t->minute);
+    buf_putc(b, ':');
+    buf_put2(b, t->second);
+}
+
+/* Reads the clock through the platform (one udate message), with a log line
+ * before the call so a call that never returns shows in the log. 0 when read. */
+static int clock_read(ws_server *s, ws_camclk_time *t) {
+    if (!s->plat.clock_get) return -1;
+    cb_log(s, "clock_get_start", 0);
+    return s->plat.clock_get(s->plat.ctx, t) ? -1 : 0;
+}
+
+/* The three clock keys of /status and of POST /clock's answer, each null when
+ * not known: camera_time when the read failed or the state is not local time,
+ * the offsets when the read failed or the area record is not valid. */
+static void buf_put_clock(ws_buf *w, int read_rc, const ws_camclk_time *t) {
+    int time_ok = read_rc == 0 && t->state == WS_CAMCLK_STATE_LOCAL &&
+                  t->month >= 1u && t->month <= 12u && t->day >= 1u && t->day <= 31u &&
+                  t->hour <= 23u && t->minute <= 59u && t->second <= 59u && t->year <= 9999u;
+    int area_ok = read_rc == 0 && t->area_state == WS_CAMCLK_AREA_VALID;
+    buf_puts(w, "\"camera_time\":");
+    if (time_ok) {
+        buf_putc(w, '"');
+        buf_put_iso(w, t);
+        buf_putc(w, '"');
+    } else {
+        buf_puts(w, "null");
+    }
+    buf_puts(w, ",\"camera_tz_min\":");
+    if (area_ok) buf_puti(w, t->tz_min); else buf_puts(w, "null");
+    buf_puts(w, ",\"camera_dst_min\":");
+    if (area_ok) buf_puti(w, t->dst_min); else buf_puts(w, "null");
+}
+
 static int send_status(ws_server *s, ws_conn *c) {
     char b[WS_STATUS_MAX];   /* the widest body is checked (status_widest_has_margin) */
     ws_buf o;
@@ -1621,6 +1682,18 @@ static int send_status(ws_server *s, ws_conn *c) {
     buf_putu(w, s->errors);
     buf_puts(w, ",\"uptime_ms\":");
     buf_putu(w, (uint32_t)(cb_now(s) - s->start_ms));
+    {
+        /* Additive: the camera's own clock, read live (one udate message),
+         * and whether POST /clock may set it. */
+        ws_camclk_time t;
+        int rc;
+        ws_memset(&t, 0, sizeof(t));
+        rc = clock_read(s, &t);
+        buf_putc(w, ',');
+        buf_put_clock(w, rc, &t);
+        buf_puts(w, ",\"clock_set\":");
+        buf_puts(w, s->cfg.clock_set ? "true" : "false");
+    }
     /* Additive fields for a progress bar: queue_len counts superseded .JPG
      * records too (a RAW+JPG shot can read 2); queue_ready does not. */
     buf_puts(w, ",\"queue_ready\":");
@@ -3260,6 +3333,84 @@ static int json_get_str(const char *body, uint32_t blen, const char *k1, const c
     return 0;
 }
 
+/* A JSON integer value for key `k` inside [body, body+blen): optional '-',
+ * 1 to 5 digits, then a delimiter. 1 if found and well formed, else 0. */
+static int json_get_int(const char *body, uint32_t blen, const char *k, int32_t *out) {
+    uint32_t kl = ws_strlen(k), i = 0;
+    while (i + kl + 2u < blen) {
+        if (body[i] == '"' && ws_memcmp(body + i + 1u, k, kl) == 0 && body[i + 1u + kl] == '"') {
+            uint32_t j = i + kl + 2u, nd = 0;
+            int32_t v = 0;
+            int neg = 0;
+            while (j < blen && (body[j] == ' ' || body[j] == '\t')) j++;
+            if (j >= blen || body[j] != ':') return 0;
+            j++;
+            while (j < blen && (body[j] == ' ' || body[j] == '\t')) j++;
+            if (j < blen && body[j] == '-') { neg = 1; j++; }
+            while (j < blen && body[j] >= '0' && body[j] <= '9') {
+                if (++nd > 5u) return 0;
+                v = v * 10 + (body[j] - '0');
+                j++;
+            }
+            if (!nd) return 0;
+            if (j < blen && body[j] != ',' && body[j] != '}' && body[j] != ' ' &&
+                body[j] != '\t' && body[j] != '\r' && body[j] != '\n')
+                return 0;
+            *out = neg ? -v : v;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int clock_digits(const char *s, uint32_t n, uint32_t *v) {
+    uint32_t i, acc = 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        acc = acc * 10u + (uint32_t)(s[i] - '0');
+    }
+    *v = acc;
+    return 1;
+}
+
+/* POST /clock's body: {"time": "YYYY-MM-DDTHH:MM:SS", "tz_min": <int>,
+ * "dst_min": <int>}, all three required. time is a calendar date and time in
+ * the clock unit's year window; tz_min and dst_min in -1440..1440. Fills t as
+ * local time (state 0) with a valid area record. 0 when good. */
+static int clock_body(const char *body, uint32_t blen, ws_camclk_time *t) {
+    char ts[24];
+    uint32_t y, mo, d, h, mi, se, dim;
+    int32_t tz, dst;
+    if (!json_get_str(body, blen, "time", 0, ts, sizeof(ts))) return -1;
+    if (ws_strlen(ts) != 19u || ts[4] != '-' || ts[7] != '-' || ts[10] != 'T' || ts[13] != ':' || ts[16] != ':')
+        return -1;
+    if (!clock_digits(ts, 4, &y) || !clock_digits(ts + 5, 2, &mo) || !clock_digits(ts + 8, 2, &d) ||
+        !clock_digits(ts + 11, 2, &h) || !clock_digits(ts + 14, 2, &mi) || !clock_digits(ts + 17, 2, &se))
+        return -1;
+    if (y < WS_CAMCLK_YEAR_MIN || y > WS_CAMCLK_YEAR_MAX || mo < 1u || mo > 12u) return -1;
+    if (mo == 2u) dim = (y & 3u) ? 28u : 29u;
+    else if (mo == 4u || mo == 6u || mo == 9u || mo == 11u) dim = 30u;
+    else dim = 31u;
+    if (d < 1u || d > dim || h > 23u || mi > 59u || se > 59u) return -1;
+    if (!json_get_int(body, blen, "tz_min", &tz) || !json_get_int(body, blen, "dst_min", &dst)) return -1;
+    if (tz < -WS_CAMCLK_OFFSET_MAX || tz > WS_CAMCLK_OFFSET_MAX ||
+        dst < -WS_CAMCLK_OFFSET_MAX || dst > WS_CAMCLK_OFFSET_MAX)
+        return -1;
+    ws_memset(t, 0, sizeof(*t));
+    t->year = (uint16_t)y;
+    t->month = (uint8_t)mo;
+    t->day = (uint8_t)d;
+    t->hour = (uint8_t)h;
+    t->minute = (uint8_t)mi;
+    t->second = (uint8_t)se;
+    t->state = WS_CAMCLK_STATE_LOCAL;
+    t->tz_min = (int16_t)tz;
+    t->dst_min = (int16_t)dst;
+    t->area_state = WS_CAMCLK_AREA_VALID;
+    return 0;
+}
+
 static int cfg_clean_line_str(const char *s, uint32_t min_len, uint32_t max_len) {
     uint32_t n = 0;
     if (!s) return 0;
@@ -3554,6 +3705,58 @@ static int http_serve_one(ws_server *s, ws_conn *c) {
             return send_error(c, 500, "Internal Server Error", "{\"error\":\"isp_reset\"}");
         return send_json(c, "{\"ok\":true,\"active\":false}", 26);
     }
+    if (ws_streq(target, "/clock")) {
+        char body[256], out[160];
+        uint32_t blen = 0;
+        ws_camclk_time t;
+        int32_t result = 0;
+        int rc;
+        ws_buf o;
+        if (!ws_streq(method, "POST"))
+            return send_error(c, 405, "Method Not Allowed", "{\"error\":\"method\"}");
+        if (!s->cfg.clock_set)
+            return send_error(c, 403, "Forbidden", "{\"error\":\"clock_set_off\"}");
+        if (!s->plat.clock_set)
+            return send_error(c, 501, "Not Implemented", "{\"error\":\"clock_unsupported\"}");
+        content_length = header_value(req, "Content-Length", 14);
+        if (content_length) {
+            uint32_t want = 0;
+            if (ws_parse_u32(content_length, &want) == 0) {
+                uint32_t take;
+                if (want > sizeof(body) - 1u) want = (uint32_t)(sizeof(body) - 1u);
+                take = (prebody_len < want) ? prebody_len : want;
+                if (take) { ws_memcpy(body, prebody, take); blen = take; }
+                while (blen < want) {
+                    if (must_stop(s, 0) || (uint32_t)(now_ms(s) - t0) >= WS_REQ_DEADLINE_MS) break;
+                    n = c->recv(c->ctx, body + blen, want - blen);
+                    if (n <= 0) break;
+                    blen += (uint32_t)n;
+                }
+            }
+        }
+        body[blen] = 0;
+        if (clock_body(body, blen, &t) != 0)
+            return send_error(c, 400, "Bad Request", "{\"error\":\"clock_body\"}");
+        cb_log(s, "clock_set_start", 0);
+        rc = s->plat.clock_set(s->plat.ctx, &t, s->cfg.clock_mode ? s->cfg.clock_mode : WS_CAMCLK_MODE_MENU,
+                               &result);
+        cb_log(s, "clock_set_rc", (uint32_t)rc);
+        if (rc == -1)
+            return send_error(c, 400, "Bad Request", "{\"error\":\"clock_refused\"}");
+        buf_init(&o, out, sizeof(out));
+        if (rc != 0) {
+            buf_puts(&o, "{\"error\":\"set_failed\",\"result\":");
+            buf_puti(&o, result);
+            buf_putc(&o, '}');
+            return send_error(c, 502, "Bad Gateway", out);
+        }
+        ws_memset(&t, 0, sizeof(t));
+        rc = clock_read(s, &t);
+        buf_putc(&o, '{');
+        buf_put_clock(&o, rc, &t);
+        buf_putc(&o, '}');
+        return send_json(c, out, o.len);
+    }
     if (ws_streq(target, "/config")) {
         char body[256];
         uint32_t blen = 0;
@@ -3795,6 +3998,14 @@ int ws_parse_cfg(ws_config *c, const char *text) {
             }
             else if (ws_streq(key, "isp_write")) {
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->isp_write = (uint8_t)(v[0] - '0');
+            }
+            else if (ws_streq(key, "clock_set")) {
+                /* on (or 1): POST /clock may set the camera's clock; off (or 0): the default. */
+                if (cfg_is(v, vn, "on") || cfg_is(v, vn, "1")) c->clock_set = 1;
+                else if (cfg_is(v, vn, "off") || cfg_is(v, vn, "0")) c->clock_set = 0;
+            }
+            else if (ws_streq(key, "clock_mode")) {
+                if (vn == 1 && (v[0] == '1' || v[0] == '2')) c->clock_mode = (uint8_t)(v[0] - '0');
             }
             else if (ws_streq(key, "ble_prov")) {
                 if (vn == 1 && (v[0] == '0' || v[0] == '1')) c->ble_prov = (uint8_t)(v[0] - '0');

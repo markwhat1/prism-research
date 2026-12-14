@@ -524,6 +524,9 @@ static void server_up(void) {
     plat.ctx = 0; plat.now_ms = platform_now_cb; plat.log = platform_log_cb;
     plat.set_power = platform_set_power; plat.should_stop = platform_should_stop;
     plat.yield = platform_yield;
+    plat.isp_status = 0; plat.isp_apply = 0; plat.isp_reset = 0;
+    plat.save_sta_cfg = 0; plat.apply_net_cfg = 0;
+    plat.clock_get = 0; plat.clock_set = 0;
     ws_init(&WS_STATE->srv, &cfg, &fs, &plat, WS_STATE->io, sizeof(WS_STATE->io));
 }
 
