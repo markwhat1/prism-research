@@ -1,6 +1,7 @@
 /* Host checks for the camera clock unit (wifisync_camclk.c): the cmd 2 and cmd 0
  * messages byte for byte, reply decoding, every set range check, the lookup checks,
- * the get and set call sequences, ISO text.
+ * the get and set call sequences, ISO text, and the library paths against the real
+ * ILCE-6400 /proc/self/maps lines (through the resolver's rs_maps_line).
  *
  * No firmware here: the functions' bytes are synthetic, so their hashes are set for
  * this build (the real ones come from the dumped libraries; a later Unicorn test
@@ -14,6 +15,9 @@
 #define WS_CAMCLK_SYNC_FNV        0x04cb0ae9u
 #define WS_CAMCLK_SYNC_HELPER_FNV 0xf08bfc19u
 #include "wifisync_camclk.c"
+#include "wifisync_resolver.c"     /* rs_maps_line, for the library path checks */
+#include "wifisync_camclk_rs.h"
+#include "wifisync_pin_rs.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -99,7 +103,10 @@ static void t_set_ranges(void) {
     REFUSE("sec60", second, 60, 1, WS_CAMCLK_E_DATE);
     REFUSE("year_low", year, 1999, 1, WS_CAMCLK_E_DATE);
     REFUSE("year_high", year, 2100, 1, WS_CAMCLK_E_DATE);
+    REFUSE("year_2038", year, 2038, 1, WS_CAMCLK_E_DATE);   /* udate would reset it to its default date */
 #undef REFUSE
+    t = t_ok(); t.year = 2037; t.month = 12; t.day = 31; t.hour = 23; t.minute = 59; t.second = 59;
+    chk("year_2037_last_ok", ws_camclk_check_set(&t, 1) == WS_CAMCLK_OK);
     t = t_ok(); t.tz_min = -1440; t.dst_min = 1440;
     chk("tz_dst_edges", ws_camclk_check_set(&t, 1) == WS_CAMCLK_OK);
     t = t_ok(); t.month = 2; t.day = 29; t.year = 2028;
@@ -314,10 +321,61 @@ static void t_iso(void) {
     chk("iso_feb30", ws_camclk_parse_iso("2026-02-30T15:18:07", 19, &t) != 0);
     chk("iso_hour24", ws_camclk_parse_iso("2026-12-14T24:00:00", 19, &t) != 0);
     chk("iso_year", ws_camclk_parse_iso("1999-12-14T15:18:07", 19, &t) != 0);
+    chk("iso_year_2038", ws_camclk_parse_iso("2038-01-01T00:00:00", 19, &t) != 0);
     chk("iso_untouched", t.year == 2001);
     chk("names", strcmp(ws_camclk_reason_name(WS_CAMCLK_E_DATE), "date") == 0 &&
                  strcmp(ws_camclk_reason_name(WS_CAMCLK_E_NOT_FOUND), "not_found") == 0 &&
                  strcmp(ws_camclk_reason_name(99), "?") == 0);
+}
+
+/* ------------------------------------------------------------ library paths */
+/* The ILCE-6400 im.elf mappings of the two libraries, verbatim from the read-only E0261
+ * /proc/149/maps capture (tools/native_camera/mlv2/reference_layout_ilce6400.txt lines
+ * 8-13), with the rootfs librt lines before them. nflasha15 (dev fc:0f) is mounted at
+ * /usr; the rootfs (fc:07) /lib holds neither library. */
+static const char *const maps_6400[] = {
+    "04001000-04006000 r-xp 00000000 fc:07 477        /lib/librt-2.11.2.so\n",
+    "04006000-0400d000 ---p 00005000 fc:07 477        /lib/librt-2.11.2.so\n",
+    "0400f000-04015000 r-xp 00000000 fc:0f 22355      /usr/lib/libosal_uipc.so\n",
+    "04015000-0401d000 ---p 00006000 fc:0f 22355      /usr/lib/libosal_uipc.so\n",
+    "0401d000-0401e000 rw-p 00006000 fc:0f 22355      /usr/lib/libosal_uipc.so\n",
+    "0401e000-04020000 r-xp 00000000 fc:0f 22394      /usr/lib/libbackup.so\n",
+    "04020000-04027000 ---p 00002000 fc:0f 22394      /usr/lib/libbackup.so\n",
+    "04027000-04028000 rw-p 00001000 fc:0f 22394      /usr/lib/libbackup.so\n",
+};
+/* The path inside the nflasha15 image, as a camera line would show it if it were mapped
+ * there: the mod must not take it for the library. */
+static const char *const maps_lib_only[] = {
+    "0400f000-04015000 r-xp 00000000 fc:0f 22355      /lib/libosal_uipc.so\n",
+    "04015000-0401d000 ---p 00006000 fc:0f 22355      /lib/libosal_uipc.so\n",
+    "0401d000-0401e000 rw-p 00006000 fc:0f 22355      /lib/libosal_uipc.so\n",
+};
+
+/* Feeds `n` lines to rs_maps_line for `path`, as the mod's maps_feed does; the first
+ * failure, else RS_OK. */
+static uint32_t feed(rs_image *img, const char *const *lines, uint32_t n, const char *path) {
+    uint32_t i, rc, first = RS_OK;
+    rs_image_init(img);
+    for (i = 0; i < n; i++) {
+        rc = rs_maps_line(img, lines[i], (uint32_t)strlen(lines[i]), path);
+        if (rc && !first) first = rc;
+    }
+    return first;
+}
+
+static void t_paths(void) {
+    rs_image img;
+    chk("osal_path_is_usr_lib", strcmp(WS_CAMCLK_OSAL_PATH, "/usr/lib/libosal_uipc.so") == 0);
+    chk("osal_resolves_6400", feed(&img, maps_6400, 8, WS_CAMCLK_OSAL_PATH) == RS_OK && img.has_base &&
+                              img.base == 0x0400f000u && img.nregions == 2u &&
+                              img.region[0].len == 0x6000u && (img.region[0].flags & RS_X) &&
+                              img.region[1].addr == 0x0401d000u && (img.region[1].flags & RS_W));
+    chk("backup_resolves_6400", feed(&img, maps_6400, 8, WS_PIN_LIB_PATH) == RS_OK && img.has_base &&
+                                img.base == 0x0401e000u && img.nregions == 2u);
+    chk("osal_lib_only_not_found", feed(&img, maps_lib_only, 3, WS_CAMCLK_OSAL_PATH) == RS_OK &&
+                                   !img.has_base && img.nregions == 0u);
+    chk("old_path_misses_6400", feed(&img, maps_6400, 8, "/lib/libosal_uipc.so") == RS_OK && !img.has_base &&
+                                img.nregions == 0u);
 }
 
 int main(void) {
@@ -329,6 +387,7 @@ int main(void) {
     t_set();
     t_find();
     t_iso();
+    t_paths();
     printf("camclk_host checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

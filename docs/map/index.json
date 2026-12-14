@@ -5841,6 +5841,7 @@
       "active_claims": [
         "C12",
         "C13",
+        "C2600001",
         "C14",
         "C0896W",
         "C15",
@@ -14429,6 +14430,13 @@
       }
     ],
     "E0261": [
+      {
+        "area": "mods",
+        "kind": "claim",
+        "id": "C2600001",
+        "file": "0261-app-liveview-queue-roots.md",
+        "status": "verified-offline"
+      },
       {
         "area": "usb-composite",
         "kind": "claim",
@@ -36890,6 +36898,15 @@
         "kind": "claim",
         "id": "C2600",
         "file": "2600-avcam-eight-knot-photometric-exposure-correction.md",
+        "status": "verified-offline"
+      }
+    ],
+    "E2600001": [
+      {
+        "area": "mods",
+        "kind": "claim",
+        "id": "C2600001",
+        "file": "2600001-wifisync-camera-clock-osal-library-is-usr-lib-on-ilce-6400.md",
         "status": "verified-offline"
       }
     ],
@@ -68615,6 +68632,9 @@
     "2600-avcam-eight-knot-photometric-exposure-correction.md": [
       "imaging-pipeline",
       "qemu-a6400"
+    ],
+    "2600001-wifisync-camera-clock-osal-library-is-usr-lib-on-ilce-6400.md": [
+      "mods"
     ],
     "2601-avcam-photometric-correction-selection-and-publication.md": [
       "imaging-pipeline",

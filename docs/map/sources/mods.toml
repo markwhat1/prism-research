@@ -70,6 +70,7 @@ records = [
   "E0829:ilce-7rm4a",
   "E0896:fsys-drive",
   "E0894:wifisync-capture",
+  "E2600001",
   "E0893:ilce-7rm4a",
   "E0894:ilce-7rm4a",
   "E0895:ilce-7rm4a",
@@ -353,6 +354,13 @@ entities = ["mod.wifisync"]
 status = "verified-offline"
 text = "The WiFiSync SMOD v2 mod builds as a 29,672-byte RLC1 mod with one 12-byte ConPutWriteStill hook whose original bytes equal the pinned ILCE-6400 libmpr.so, and a 311,296-byte bss."
 evidence = ["E0698"]
+
+[[claim]]
+id = "C2600001"
+entities = ["mod.wifisync"]
+status = "verified-offline"
+text = "On the ILCE-6400, im.elf maps libosal_uipc.so and libbackup.so as /usr/lib/libosal_uipc.so and /usr/lib/libbackup.so (nflasha15, mounted at /usr: inodes 22355 and 22394 in the image and in the E0261 maps; the rootfs /lib has neither). WiFiSync's camera clock looked for /lib/libosal_uipc.so, which matches no maps line, so the clock was never found (fail safe, nothing sent); it now looks for /usr/lib/libosal_uipc.so, and a host check on the real lines finds it at 0x0400f000. Not yet run on a camera."
+evidence = ["E2600001", "E0261"]
 
 [[claim]]
 id = "C14"

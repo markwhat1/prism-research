@@ -7,11 +7,13 @@
 #include "wifisync_camclk.h"
 #include "wifisync_resolver.h"
 
-/* The mapped libosal_uipc.so, as the mod sees it in /proc/self/maps. The dump has it
- * in /lib. libbackup.so is the pin unit's mapping (WS_PIN_LIB_PATH); the dump has it
- * in /lib too. TODO(clock-52): check both paths against /proc/self/maps on the camera
- * (one may be a symlink). */
-#define WS_CAMCLK_OSAL_PATH "/lib/libosal_uipc.so"
+/* The mapped libosal_uipc.so, as the mod sees it in /proc/self/maps; the resolver
+ * matches the path exactly. The library lives in nflasha15, which the camera mounts at
+ * /usr: inside that image it is /lib/libosal_uipc.so (inode 22355), and the ILCE-6400
+ * maps (E0261, tools/native_camera/mlv2/reference_layout_ilce6400.txt) show the same
+ * inode as /usr/lib/libosal_uipc.so. The rootfs /lib has no copy and no link.
+ * libbackup.so is the pin unit's mapping (WS_PIN_LIB_PATH, /usr/lib too). */
+#define WS_CAMCLK_OSAL_PATH "/usr/lib/libosal_uipc.so"
 
 /* A ws_camclk_lookup over `img`, opened with rs_elf_open(img, RS_ET_DYN). Names go
  * through rs_func (defined global STT_FUNC, Thumb bit, 2-aligned, in one readable
