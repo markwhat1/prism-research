@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="426" viewBox="0 0 880 426" role="img" aria-label="VCD Codec &amp; ZIMA SABIN Status: 60.21%">
+  <defs><style>
+    .bg{fill:#0d1117}.card{fill:#161b22;stroke:#30363d;stroke-width:1}
+    .title{fill:#f0f6fc;font:700 20px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .sub{fill:#8b949e;font:400 13px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .pct{fill:#58a6ff;font:700 26px ui-monospace,SFMono-Regular,Consolas,monospace}
+    .lbl{fill:#c9d1d9;font:600 12px ui-monospace,SFMono-Regular,Consolas,monospace}
+    .txt{fill:#8b949e;font:400 12px -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif}
+    .num{fill:#f0f6fc;font:600 12px ui-monospace,SFMono-Regular,Consolas,monospace}
+  </style></defs>
+  <rect class="bg" width="880" height="426"/>
+  <rect class="card" x="12" y="12" width="856" height="402" rx="10"/>
+  <text class="title" x="28" y="44">VCD Codec &amp; ZIMA SABIN Status</text>
+  <text class="sub" x="28" y="66">VCD Codec Phase-0 (11764 fn, 1937 str)</text>
+  <text class="pct" x="852" y="52" text-anchor="end">60.21%</text>
+  <rect x="28" y="82" width="824" height="14" rx="4" fill="#21262d"/>
+  <rect x="28.00" y="82" width="157.47" height="14" fill="#3fb950"/>
+  <rect x="185.47" y="82" width="85.46" height="14" fill="#58a6ff"/>
+  <rect x="270.93" y="82" width="431.02" height="14" fill="#d29922"/>
+  <rect x="701.95" y="82" width="150.05" height="14" fill="#484f58"/>
+  <rect x="28" y="108" width="10" height="10" rx="2" fill="#3fb950"/>
+  <text class="txt" x="43" y="117">SPEC_READY: 2633</text>
+  <rect x="188" y="108" width="10" height="10" rx="2" fill="#58a6ff"/>
+  <text class="txt" x="203" y="117">DECOMPILED: 1429</text>
+  <rect x="348" y="108" width="10" height="10" rx="2" fill="#d29922"/>
+  <text class="txt" x="363" y="117">LOCATED: 7207</text>
+  <rect x="508" y="108" width="10" height="10" rx="2" fill="#484f58"/>
+  <text class="txt" x="523" y="117">UNMAPPED: 2509</text>
+  <text class="lbl" x="28" y="163">C1A</text>
+  <text class="txt" x="88" y="163">VCD image header, boot vectors and MIPS32...</text>
+  <text class="txt" x="455" y="163" text-anchor="end">18 fn</text>
+  <rect x="472" y="153" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="153" width="142.97" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="163" text-anchor="end"> 47.66%</text>
+  <text class="lbl" x="28" y="191">C1B</text>
+  <text class="txt" x="88" y="191">Exception/SPU-ISR dispatch, tasks and ser...</text>
+  <text class="txt" x="455" y="191" text-anchor="end">65 fn</text>
+  <rect x="472" y="181" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="181" width="101.82" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="191" text-anchor="end"> 33.94%</text>
+  <text class="lbl" x="28" y="219">C1C</text>
+  <text class="txt" x="88" y="219">ARM IMOLA&lt;-&gt;VCD command mailbox and encod...</text>
+  <text class="txt" x="455" y="219" text-anchor="end">533 fn</text>
+  <rect x="472" y="209" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="209" width="85.74" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="219" text-anchor="end"> 28.58%</text>
+  <text class="lbl" x="28" y="247">C2A</text>
+  <text class="txt" x="88" y="247">sa_avce encoder macroblock and height limits</text>
+  <text class="txt" x="455" y="247" text-anchor="end">98 fn</text>
+  <rect x="472" y="237" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="237" width="101.34" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="247" text-anchor="end"> 33.78%</text>
+  <text class="lbl" x="28" y="275">C2B</text>
+  <text class="txt" x="88" y="275">VBB input/output format and BasebandConf....</text>
+  <text class="txt" x="455" y="275" text-anchor="end">245 fn</text>
+  <rect x="472" y="265" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="265" width="96.89" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="275" text-anchor="end"> 32.30%</text>
+  <text class="lbl" x="28" y="303">C2C</text>
+  <text class="txt" x="88" y="303">H.264 SPS/PPS/VUI emission and frame framing</text>
+  <text class="txt" x="455" y="303" text-anchor="end">20 fn</text>
+  <rect x="472" y="293" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="293" width="108.91" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="303" text-anchor="end"> 36.30%</text>
+  <text class="lbl" x="28" y="331">C2D</text>
+  <text class="txt" x="88" y="331">Non-AVC codec containers and decode/encod...</text>
+  <text class="txt" x="455" y="331" text-anchor="end">331 fn</text>
+  <rect x="472" y="321" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="321" width="103.94" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="331" text-anchor="end"> 34.65%</text>
+  <text class="lbl" x="28" y="359">C2E</text>
+  <text class="txt" x="88" y="359">VENC rate, VBV and GOP parameter setters</text>
+  <text class="txt" x="455" y="359" text-anchor="end">277 fn</text>
+  <rect x="472" y="349" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="349" width="91.73" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="359" text-anchor="end"> 30.58%</text>
+  <text class="lbl" x="28" y="387">C9R</text>
+  <text class="txt" x="88" y="387">Residue: unattributed containers, functio...</text>
+  <text class="txt" x="455" y="387" text-anchor="end">10177 fn</text>
+  <rect x="472" y="377" width="300" height="10" rx="3" fill="#21262d"/>
+  <rect x="472" y="377" width="118.70" height="10" rx="3" fill="#58a6ff"/>
+  <text class="num" x="852" y="387" text-anchor="end"> 39.57%</text>
+</svg>
