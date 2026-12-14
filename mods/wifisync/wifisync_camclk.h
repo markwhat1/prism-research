@@ -69,15 +69,20 @@
 #define WS_CAMCLK_MODE_MENU   1u        /* inferred: the plain menu set (default clock_mode) */
 #define WS_CAMCLK_MODE_AUTO   2u        /* inferred: the phone auto-correction path */
 
-/* TODO(clock-52): the year range udate accepts was not traced. WiFiSync accepts only
- * this window; the leap rule below (year & 3) is exact inside it. */
+/* The local years WiFiSync sends. udate.ko (udate_get_localtime, run again by a set
+ * right after it stores the time) resets the clock to its backup default date when the
+ * local year is above 2037, and the set still returns 0 (rea-52b, static, ILCE-6400
+ * udate.ko): so 2037 is the last year that sticks. It also resets below the default
+ * date's year, a per-camera value read at module init from backup keys
+ * 0x90000e/0x90000f. TODO(clock-52): that floor is not known; 2000 is WiFiSync's own
+ * floor, not udate's. The leap rule below (year & 3) is exact inside this window. */
 #define WS_CAMCLK_YEAR_MIN    2000u
-#define WS_CAMCLK_YEAR_MAX    2099u
+#define WS_CAMCLK_YEAR_MAX    2037u
 
 /* ------------------------------------------------------------ the functions */
 /* Each by exact name, size and 32-bit FNV-1a of all its bytes, as the pin unit does.
- * Values from the ILCE-6400 dump (/lib/libosal_uipc.so, /lib/libbackup.so of
- * nflasha15); backup_sync_msg equals the pin unit's helper. TODO(clock-52): not yet
+ * Values from the ILCE-6400 dump (/usr/lib/libosal_uipc.so, /usr/lib/libbackup.so on
+ * the camera: /lib of nflasha15, mounted at /usr); backup_sync_msg equals the pin unit's helper. TODO(clock-52): not yet
  * recomputed on the other 32-bit sets (a Unicorn test will). */
 #define WS_CAMCLK_SEND_NAME       "osal_snd_sync_direct"
 #define WS_CAMCLK_SEND_SIZE       336u

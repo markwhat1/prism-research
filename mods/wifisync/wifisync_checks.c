@@ -4246,8 +4246,10 @@ static int fake_clock_get(void *ctx, ws_camclk_time *out) {
     out->tz_min = -420;
     return g_clk_get_rc;
 }
+static uint32_t g_clk_sets;
 static int fake_clock_set(void *ctx, const ws_camclk_time *t, uint32_t mode, int32_t *result) {
     (void)ctx; (void)t; (void)mode;
+    g_clk_sets++;
     *result = 0;
     return 0;
 }
@@ -4308,6 +4310,22 @@ static void run_clock_log_checks(void) {
                                      logged("clock_set_rc", 0) && logged("clock_get_start", 0));
     clock_req(set);
     chk("clock_log_post_every_call_again", logged("clock_set_start", 0) && logged("clock_get_start", 0));
+
+    /* udate resets a local year above 2037 to its default date and still returns 0, so
+     * 2038 is refused before anything is sent; 2037-12-31 is the last time sent. */
+    {
+        static const char y2038[] = "POST /clock HTTP/1.1\r\nContent-Length: 54\r\n\r\n"
+                                    "{\"time\":\"2038-01-01T00:00:00\",\"tz_min\":60,\"dst_min\":0}";
+        static const char y2037[] = "POST /clock HTTP/1.1\r\nContent-Length: 54\r\n\r\n"
+                                    "{\"time\":\"2037-12-31T23:59:59\",\"tz_min\":60,\"dst_min\":0}";
+        uint32_t sets = g_clk_sets;
+        clock_req(y2038);
+        chk("clock_year_2038_refused_nothing_sent",
+            contains(g_conn.resp, "HTTP/1.1 400 ") && contains(g_conn.resp, "\"error\":\"clock_body\"") &&
+                g_clk_sets == sets && !logged_any("clock_set_start"));
+        clock_req(y2037);
+        chk("clock_year_2037_sent", contains(g_conn.resp, "HTTP/1.1 200 ") && g_clk_sets == sets + 1u);
+    }
 
     /* A new ON (ws_init) logs the first read again. */
     reset_all();

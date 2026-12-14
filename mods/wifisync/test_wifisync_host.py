@@ -1412,6 +1412,10 @@ def run_clock(server_exe: Path) -> None:
                 "year_1999": json.dumps(
                     {"time": "1999-12-31T23:59:59", "tz_min": 0, "dst_min": 0}
                 ).encode(),
+                # udate resets a local year above 2037 to its default date.
+                "year_2038": json.dumps(
+                    {"time": "2038-01-01T00:00:00", "tz_min": 0, "dst_min": 0}
+                ).encode(),
                 "hour_24": json.dumps(
                     {"time": "2027-01-02T24:00:00", "tz_min": 0, "dst_min": 0}
                 ).encode(),
