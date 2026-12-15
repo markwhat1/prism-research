@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -20,6 +21,36 @@ from tools.research import package_mlv2_sd
 
 MLV2 = PROJECT_ROOT / "tools" / "native_camera" / "mlv2"
 WORKER = MLV2 / "sd_boot_ilce6400.sh"
+
+# The joint form's MLV2.TAR (spec #65, markwhat1/a6400-wifi#67): the default ILCE-6400 bundle plus the
+# auto-on WiFiSync, in this order.
+JOINT_MEMBERS = ["guard", "mlv2.req", "core.bin", "MenuTouchFull.mod", "ModsTabIcon.rle", "WiFiSync.mod"]
+# The default bundle's pinned assets (MenuTouchFull and the Mods tab icon).
+PINNED_ASSETS = {
+    "MenuTouchFull.mod": "128881e4e274d7aeb5865250594064d90f773ce3f8e6620fce0e1f675ee6edfa",
+    "ModsTabIcon.rle": "1690720dce59a39505284190f049425e8fcceef3c6c302288c19b3ff17ae0fc6",
+}
+
+
+def _smod_v2(name: str, flags: int) -> bytes:
+    """A minimal SMOD v2 file: header and a two-instruction body."""
+    code = b"\x70\x47\x00\xbf"
+    return struct.pack("<III32s6I", 0x444F4D53, 2, flags, name.encode("ascii").ljust(32, b"\0"),
+                       len(code), 0, 0, 1, 1, 0) + code
+
+
+def _smod_flags(data: bytes) -> int:
+    return struct.unpack_from("<I", data, 8)[0]
+
+
+def _tar_members(path: Path) -> dict[str, bytes]:
+    with tarfile.open(path, mode="r:") as tf:
+        return {m.name: tf.extractfile(m).read() for m in tf.getmembers()}  # type: ignore[union-attr]
+
+
+def _write_core_build(bdir: Path) -> None:
+    for name, data in (("mlv2_guard_arm", b"G"), ("mlv2.req", b"R"), ("core.bin", b"C")):
+        (bdir / name).write_bytes(data)
 
 
 def _make_fw200_sd_build(
@@ -104,6 +135,55 @@ class SdBootIlce6400WorkerTests(unittest.TestCase):
             self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
             self.assertIn("ILCE-6400 FW 2.00 (8.2.6.0) standalone SD worker", script)
             self.assertIn("find_im_pid()", script)
+
+
+class Ilce6400JointPackageTests(unittest.TestCase):
+    """package_mlv2_sd's joint form: the default bundle, its checks, and an auto-on WiFiSync."""
+
+    def test_joint_package_keeps_the_default_bundle_and_adds_auto_on_wifisync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            _write_core_build(bdir)
+            ws = bdir / "wifisync" / "WiFiSync-auto-on.mod"
+            ws.parent.mkdir()
+            ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
+            res = package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+            payload = (bdir / "card/MLV2.TAR").read_bytes()
+            members = _tar_members(bdir / "card/MLV2.TAR")
+            self.assertEqual(list(members), JOINT_MEMBERS)
+            self.assertEqual(res["members"], JOINT_MEMBERS)
+            for name, digest in PINNED_ASSETS.items():
+                self.assertEqual(hashlib.sha256(members[name]).hexdigest(), digest, name)
+            self.assertEqual(members["WiFiSync.mod"], ws.read_bytes())
+            script = (bdir / "companion/mlv2_sd_boot.sh").read_text(encoding="ascii")
+            self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
+
+    def test_joint_package_refuses_the_tracked_mod_manager_wifisync(self) -> None:
+        # mods/wifisync/WiFiSync.mod is the Mod Manager prebuilt: RELOC | SUBMENU, no auto-on bit.
+        prebuilt = PROJECT_ROOT / "mods/wifisync/WiFiSync.mod"
+        self.assertEqual(_smod_flags(prebuilt.read_bytes()), 0x24)
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            _write_core_build(bdir)
+            with self.assertRaisesRegex(ValueError, "auto-on"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=prebuilt)
+            self.assertFalse((bdir / "card/MLV2.TAR").exists())
+
+    def test_joint_package_refuses_another_mod_or_another_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            _write_core_build(bdir)
+            other = bdir / "Other.mod"
+            other.write_bytes(_smod_v2("Other", 0x2C))
+            with self.assertRaisesRegex(ValueError, "WiFiSync"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=other)
+            ws = bdir / "WiFiSync.mod"
+            ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
+            with self.assertRaisesRegex(ValueError, "ILCE-6400"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400a", wifisync_auto_on=ws)
+            with self.assertRaisesRegex(ValueError, "default bundle"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws, mods=[other])
+            self.assertFalse((bdir / "card/MLV2.TAR").exists())
 
 
 class Ilce6400InstallerTests(unittest.TestCase):

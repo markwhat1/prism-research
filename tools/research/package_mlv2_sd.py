@@ -3,10 +3,31 @@
 import argparse
 import hashlib
 import io
+import struct
 import tarfile
 from pathlib import Path
 
 from project_paths import PROJECT_ROOT
+
+SMOD_MAGIC = 0x444F4D53
+SMOD_V2_FLAG_AUTO_ON = 8
+
+
+def read_auto_on_wifisync(path: Path) -> bytes:
+    """The joint ILCE-6400 form's WiFiSync: an SMOD v2 file named WiFiSync with the auto-on flag."""
+    data = path.read_bytes()
+    if len(data) < 68:
+        raise ValueError(f"{path} is not an SMOD v2 WiFiSync build")
+    magic, version, flags = struct.unpack_from("<III", data, 0)
+    name = data[12:44].split(b"\0", 1)[0]
+    if magic != SMOD_MAGIC or version != 2 or name != b"WiFiSync":
+        raise ValueError(f"{path} is not an SMOD v2 WiFiSync build")
+    if not flags & SMOD_V2_FLAG_AUTO_ON:
+        raise ValueError(
+            f"{path} has flags {flags:#x} without auto-on ({SMOD_V2_FLAG_AUTO_ON:#x}); the joint SD package "
+            "takes the auto-on pack of this tree's WiFiSync build (mods/wifisync/build_wsl.sh --auto-on-out)"
+        )
+    return data
 
 
 def build_mlv2_sd_package(
@@ -19,7 +40,13 @@ def build_mlv2_sd_package(
     dirs: list[Path] | None = None,
     card_out: Path | None = None,
     script_out: Path | None = None,
+    wifisync_auto_on: Path | None = None,
 ) -> dict[str, object]:
+    """Write card/MLV2.TAR and companion/mlv2_sd_boot.sh for one build.
+
+    wifisync_auto_on selects the joint ILCE-6400 form (MLV2_ILCE6400_FORM=joint in build_wsl.sh): the
+    default bundle with its pinned assets, then that file as WiFiSync.mod, within the installer's 1 MiB cap.
+    """
     norm_target = {
         "a6100": "ilce_6100",
         "a7c": "ilce_7c",
@@ -30,6 +57,13 @@ def build_mlv2_sd_package(
     }.get(target, target)
     if norm_target not in ("ilce_6400", "ilce_6400a", "ilce_6100", "ilce_7c", "ilce_7c_203", "ilce_7m3", "ilce_7rm3a", "ilce_7rm4a", "zv_e10"):
         raise ValueError(f"Unsupported SD package target: {target!r}")
+    wifisync = None
+    if wifisync_auto_on is not None:
+        if norm_target != "ilce_6400":
+            raise ValueError("The joint form with an auto-on WiFiSync is ILCE-6400 only")
+        if mods or dirs or slim:
+            raise ValueError("The joint form keeps the default bundle; --mod, --dir and --slim replace it")
+        wifisync = read_auto_on_wifisync(wifisync_auto_on)
 
     guard_path = build / "companion/mlv2_guard_compact.elf"
     if not guard_path.is_file():
@@ -89,6 +123,8 @@ def build_mlv2_sd_package(
             if hashlib.sha256(data).hexdigest() != expected:
                 raise ValueError(f"Asset identity mismatch: {path}")
             members[member_name] = data
+        if wifisync is not None:
+            members["WiFiSync.mod"] = wifisync
 
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w", format=tarfile.USTAR_FORMAT) as card:
@@ -100,6 +136,11 @@ def build_mlv2_sd_package(
     payload = archive.getvalue()
     if len(payload) > 4 * 1024 * 1024:
         raise ValueError("SD archive exceeds the camera reader limit")
+    if wifisync is not None:
+        from tools.research.a6400a_sd_boot_install import MAX_CARD_ARCHIVE
+
+        if len(payload) > MAX_CARD_ARCHIVE:
+            raise ValueError(f"Joint SD archive is {len(payload)} B; the installer takes at most {MAX_CARD_ARCHIVE} B")
 
     if norm_target == "ilce_7rm4a":
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce7rm4a.sh"
@@ -166,6 +207,11 @@ def main(argv: list[str] | None = None):
         default=[],
         help="Extra directory (e.g. sabin, grain) to include at archive root",
     )
+    parser.add_argument(
+        "--wifisync-auto-on",
+        type=Path,
+        help="Joint ILCE-6400 form: add this auto-on WiFiSync build as WiFiSync.mod beside the default bundle.",
+    )
     args = parser.parse_args(argv)
     res = build_mlv2_sd_package(
         args.build,
@@ -174,6 +220,7 @@ def main(argv: list[str] | None = None):
         slim=args.slim,
         mods=args.mod,
         dirs=args.dir,
+        wifisync_auto_on=args.wifisync_auto_on,
     )
     print(
         f"Packaged MLV2.TAR ({res['tar_bytes']} B, sha256={str(res['tar_sha256'])[:12]}...) "
