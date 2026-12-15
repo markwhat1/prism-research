@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 from project_paths import PROJECT_ROOT
+from tests.mlv2_sd_boot_harness import make_card_tar
 from tools.research import a6400_sd_boot_install as inst6400
 from tools.research import package_mlv2_sd
 
@@ -51,15 +52,20 @@ def _tar_members(path: Path) -> dict[str, bytes]:
 def _write_core_build(bdir: Path) -> None:
     for name, data in (("mlv2_guard_arm", b"G"), ("mlv2.req", b"R"), ("core.bin", b"C")):
         (bdir / name).write_bytes(data)
+    (bdir / "companion").mkdir()
+    (bdir / "companion/mlv2_guard_compact.elf").write_bytes(b"SMALL")
 
 
 ARM_GCC = shutil.which("arm-linux-gnueabi-gcc")
+# The camera's libc for the joint build's small guard; scripts/spec65_pytest.sh sets the default path.
+COMPACT_LIBC = os.environ.get("SPEC65_COMPACT_LIBC", "")
 STANDALONE_DEFINE = "-DMLV2_TARGET_ILCE6400_STANDALONE=1"
 
 
 def _run_build(out: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """build_wsl.sh OUT ARGS with MLV2_ILCE6400_FORM and CI_SKIP_SYSROOT taken only from env."""
-    full = {k: v for k, v in os.environ.items() if k not in ("MLV2_ILCE6400_FORM", "CI_SKIP_SYSROOT")}
+    """build_wsl.sh OUT ARGS with the form, the small guard's libc and CI_SKIP_SYSROOT taken only from env."""
+    dropped = ("MLV2_ILCE6400_FORM", "MLV2_COMPACT_LIBC", "CI_SKIP_SYSROOT")
+    full = {k: v for k, v in os.environ.items() if k not in dropped}
     full.update(env)
     return subprocess.run(
         ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args], env=full, capture_output=True, text=True, check=False
@@ -167,6 +173,7 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             self.assertEqual(res["members"], JOINT_MEMBERS)
             for name, digest in PINNED_ASSETS.items():
                 self.assertEqual(hashlib.sha256(members[name]).hexdigest(), digest, name)
+            self.assertEqual(members["guard"], b"SMALL")
             self.assertEqual(members["WiFiSync.mod"], ws.read_bytes())
             script = (bdir / "companion/mlv2_sd_boot.sh").read_text(encoding="ascii")
             self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
@@ -198,6 +205,40 @@ class Ilce6400JointPackageTests(unittest.TestCase):
                 package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws, mods=[other])
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
 
+    def test_joint_package_never_takes_the_static_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            _write_core_build(bdir)
+            (bdir / "companion/mlv2_guard_compact.elf").unlink()
+            ws = bdir / "WiFiSync.mod"
+            ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
+            with self.assertRaisesRegex(ValueError, "MLV2_COMPACT_LIBC"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+            self.assertFalse((bdir / "card/MLV2.TAR").exists())
+
+    def test_joint_package_that_overfills_tmp_bt_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            _write_core_build(bdir)
+            # The static guard's size in the package that filled the emulated camera's /tmp_bt (ticket #72).
+            (bdir / "companion/mlv2_guard_compact.elf").write_bytes(b"G" * 620_732)
+            ws = bdir / "WiFiSync.mod"
+            ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
+            with self.assertRaisesRegex(ValueError, "/tmp_bt.*1048576"):
+                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+            self.assertFalse((bdir / "card/MLV2.TAR").exists())
+            self.assertFalse((bdir / "companion/mlv2_sd_boot.sh").exists())
+
+    def test_tmp_bt_peak_counts_pages_of_the_archive_its_members_and_the_worker_files(self) -> None:
+        for label, members, pages in (
+            # 10,240-byte archive: 3 pages. Members: 2 + 1. The worker's receipt and check.log: 2.
+            ("small files", {"guard": b"G" * 5000, "core.bin": b"C"}, 8),
+            # 71,680-byte archive: 18 pages and 2 index pages. Member: 17 and 2 index pages. Worker: 2.
+            ("past 16 pages", {"guard": b"G" * 65_537}, 41),
+        ):
+            with self.subTest(label):
+                self.assertEqual(package_mlv2_sd.tmp_bt_peak(make_card_tar(members)), pages * 4096)
+
 
 class Ilce6400FormSwitchTests(unittest.TestCase):
     """MLV2_ILCE6400_FORM in build_wsl.sh: unset or standalone is today's build, joint the joint form."""
@@ -215,8 +256,30 @@ class Ilce6400FormSwitchTests(unittest.TestCase):
                 self.assertIn("MLV2_ILCE6400_FORM", res.stderr, label)
                 self.assertFalse(out.exists(), label)
 
+    def test_joint_form_without_this_cameras_libc_is_refused_before_any_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "other" / "libc-2.11.2.so"
+            other.parent.mkdir()
+            other.write_bytes(b"\x7fELF another body's libc")
+            for label, env in (
+                ("unset", {}),
+                ("missing file", {"MLV2_COMPACT_LIBC": str(Path(tmp) / "absent.so")}),
+                ("another libc", {"MLV2_COMPACT_LIBC": str(other)}),
+            ):
+                with self.subTest(label):
+                    out = Path(tmp) / label.replace(" ", "-")
+                    res = _run_build(
+                        out, "--target", "ilce_6400", env={"MLV2_ILCE6400_FORM": "joint", **env}
+                    )
+                    self.assertEqual(res.returncode, 2, res.stderr)
+                    self.assertIn("MLV2_COMPACT_LIBC", res.stderr)
+                    self.assertFalse(out.exists())
 
-@unittest.skipUnless(ARM_GCC and os.name != "nt", "needs arm-linux-gnueabi-gcc on PATH")
+
+@unittest.skipUnless(
+    ARM_GCC and COMPACT_LIBC and os.name != "nt",
+    "needs arm-linux-gnueabi-gcc on PATH and SPEC65_COMPACT_LIBC (scripts/spec65_pytest.sh sets both)",
+)
 class Ilce6400JointBuildTests(unittest.TestCase):
     """One real standalone (form unset) and one joint build, with every ARM gcc call logged."""
 
@@ -230,7 +293,8 @@ class Ilce6400JointBuildTests(unittest.TestCase):
         wrapper.chmod(0o755)
         path = f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"
         cls.out, cls.gcc_calls = {}, {}
-        for form, env in (("standalone", {}), ("joint", {"MLV2_ILCE6400_FORM": "joint"})):
+        joint = {"MLV2_ILCE6400_FORM": "joint", "MLV2_COMPACT_LIBC": COMPACT_LIBC}
+        for form, env in (("standalone", {}), ("joint", joint)):
             out, log = tmp / form, tmp / f"gcc-{form}.log"
             res = _run_build(out, "--target", "ilce_6400", env={**env, "PATH": path, "GCC_CALL_LOG": str(log)})
             if res.returncode:
@@ -273,6 +337,13 @@ class Ilce6400JointBuildTests(unittest.TestCase):
         info = inst6400.validate_sd_build(joint)
         self.assertEqual(info["tar_members"], JOINT_MEMBERS)
         self.assertLessEqual((joint / "card/MLV2.TAR").stat().st_size, inst6400.MAX_CARD_ARCHIVE)
+
+    def test_joint_archive_holds_the_small_guard_and_fits_the_cameras_tmp_bt(self) -> None:
+        joint = self.out["joint"]
+        guard = _tar_members(joint / "card/MLV2.TAR")["guard"]
+        self.assertEqual(guard, (joint / "companion/mlv2_guard_compact.elf").read_bytes())
+        self.assertLess(len(guard), 20_000)
+        self.assertLessEqual(package_mlv2_sd.tmp_bt_peak((joint / "card/MLV2.TAR").read_bytes()), 1_048_576)
 
 
 class Ilce6400InstallerTests(unittest.TestCase):

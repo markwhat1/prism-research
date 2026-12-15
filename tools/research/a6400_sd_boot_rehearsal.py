@@ -5,7 +5,8 @@ repository root, on a clean commit:
 
     python -m tools.research.a6400_sd_boot_rehearsal [--images DIR] [--out DIR]
 
-One run builds the joint package, extracts ``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
+One run builds the joint package, checks that it unpacks within the camera's 1 MiB ``/tmp_bt``, extracts
+``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
 (vfat ``/etc``) with ``7z``, and takes the trees through the camera test: ``backup-etc``, the backup
 receipt gate, an inert install, marker removal, starts without and with the card, the two-strike stop
 and its supervised reset, the strike clear, log rotation and uninstall. It then runs the WiFiSync
@@ -20,7 +21,9 @@ run. A PASS names the commit and the hashes of the only artifacts it covers. Exi
 2 is a refused command line.
 
 Inputs and setup: ``7z``, ``gcc``, ``uv``, the ARM cross toolchain that ``scripts/spec65_pytest.sh``
-finds (``SPEC65_ARMTC_ENV``), and the two flash images.
+finds (``SPEC65_ARMTC_ENV``), the camera's ``libc-2.11.2.so`` with its ``ld-linux.so.3`` (the same
+script's ``SPEC65_COMPACT_LIBC`` names the default path and is the override; without them the build step
+fails), and the two flash images.
 
 Python because it is orchestration around the Python installer and the Python worker harness
 (``tools/AGENTS.md``).
@@ -52,6 +55,7 @@ from typing import Protocol
 from project_paths import PROJECT_ROOT
 from tests import mlv2_sd_boot_harness as harness
 from tools.research import a6400_sd_boot_install as installer
+from tools.research import package_mlv2_sd as packager
 
 MODULE = "tools.research.a6400_sd_boot_rehearsal"
 DEFAULT_IMAGES = Path("/mnt/c/a6400/flash-image/in")
@@ -112,6 +116,10 @@ STAND_INS = (
     "/version.txt and the debugger's info text: the values the installer expects",
     "the /etc partition that backup-etc reads: 12,582,912 synthetic bytes",
     "the preload hook: a host model of sd_boot_hook.c's checks; the built ARM hook did not run",
+    (
+        "/tmp_bt: a directory with no size limit; the tmp-bt-fit step computes the peak, and counts only "
+        "the worker's files, not the firmware's"
+    ),
     "BusyBox: the host's dash and coreutils, limited to applets the camera has",
     "the card reader and guard: scripts; the built ARM reader and guard did not run",
     "im.elf, /proc, the card device and the clock: the harness's files and fake time",
@@ -303,7 +311,8 @@ class RealParts:
     def build(self, dest: Path) -> None:
         log = dest.parent / "build.log"
         rc, lines = self._script(
-            "MLV2_ILCE6400_FORM=joint bash tools/native_camera/mlv2/build_wsl.sh"
+            'MLV2_ILCE6400_FORM=joint MLV2_COMPACT_LIBC="$SPEC65_COMPACT_LIBC"'
+            " bash tools/native_camera/mlv2/build_wsl.sh"
             ' "$1" --target ilce_6400',
             log,
             str(dest),
@@ -418,6 +427,7 @@ class Rehearsal:
         self.steps = [
             Step("source", "The checkout is one clean commit", self.check_source),
             Step("joint-package", "Build and check the joint package", self.build),
+            Step("tmp-bt-fit", "The package unpacks within /tmp_bt", self.tmp_bt_fit),
             Step("trees", "Copy /setting and /etc from the flash images", self.trees),
             Step("backup-etc", "backup-etc on a synthetic partition", self.backup),
             Step("receipt-gate", "Install without the receipt is refused", self.gate),
@@ -625,6 +635,25 @@ class Rehearsal:
         return [
             f"MLV2.TAR {info['tar_bytes']} bytes, members {', '.join(JOINT_MEMBERS)}",
             f"hook starts only inside {DEBUGGER_EXE}; WiFiSync flags {flags:#x}",
+        ]
+
+    def tmp_bt_fit(self) -> list[str]:
+        archive = (self.build_dir / "card/MLV2.TAR").read_bytes()
+        members = self.tar_members()
+        peak = packager.tmp_bt_peak(archive)
+        unpacked = sum(map(len, members.values()))
+        numbers = (
+            f"peak {peak} of {packager.TMP_BT_BYTES} bytes: MLV2.TAR {len(archive)}, "
+            f"members {unpacked}, the rest page rounding and the worker's own files"
+        )
+        expect(
+            peak <= packager.TMP_BT_BYTES,
+            f"the package does not fit /tmp_bt: {numbers}",
+        )
+        guard = members["guard"]
+        return [
+            numbers,
+            f"guard {len(guard)} bytes, sha256 {hashlib.sha256(guard).hexdigest()}",
         ]
 
     def tar_members(self) -> dict[str, bytes]:

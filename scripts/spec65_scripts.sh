@@ -4,9 +4,11 @@
 # scripts/spec65_pytest.sh drops them from pytest.
 #
 # Usage: bash scripts/spec65_scripts.sh mlv2 | wifisync-host
-#   mlv2           a fresh ILCE-6400 build (build_wsl.sh --target ilce_6400), then the
-#                  guard host test and the Unicorn core test against it. About 2 min;
-#                  passes print ALL GUARD CASES PASSED and ALL SCENARIOS PASSED.
+#   mlv2           a fresh joint ILCE-6400 build with the camera's libc
+#                  (SPEC65_COMPACT_LIBC in scripts/spec65_pytest.sh), then a default
+#                  build (build_wsl.sh --target ilce_6400) and the guard host test and
+#                  the Unicorn core test against that one. About 2 min; passes print
+#                  ALL GUARD CASES PASSED and ALL SCENARIOS PASSED.
 #   wifisync-host  the WiFiSync host matrix. About 7 min; a pass prints
 #                  checks=528 failures=0 (at 475d1fb33).
 #
@@ -40,6 +42,8 @@ echo "spec65 $suite: output in $run"
 failed=()
 case $suite in
 mlv2)
+    MLV2_ILCE6400_FORM=joint MLV2_COMPACT_LIBC=$SPEC65_COMPACT_LIBC \
+        bash tools/native_camera/mlv2/build_wsl.sh "$run/build-joint" --target ilce_6400
     build=$run/build
     bash tools/native_camera/mlv2/build_wsl.sh "$build" --target ilce_6400
     "${SPEC65_PY[@]}" -m tools.native_camera.mlv2.test_mlv2_guard_host "$build" "$run/guard-host" ||

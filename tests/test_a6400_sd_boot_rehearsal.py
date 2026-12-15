@@ -19,6 +19,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from project_paths import PROJECT_ROOT
 from tests.mlv2_sd_boot_harness import WORKER, make_card_tar
@@ -42,6 +43,7 @@ class SyntheticParts:
     def __init__(self) -> None:
         self.dirty: tuple[str, ...] = ()
         self.hook = JOINT_HOOK
+        self.guard = b"\x7fELFGUARD"
         self.worker = WORKER.read_text(encoding="ascii")
         self.preload: bytes | None = None
         self.debugger_files = False
@@ -66,7 +68,7 @@ class SyntheticParts:
         )
         tar = make_card_tar(
             {
-                "guard": b"\x7fELFGUARD",
+                "guard": self.guard,
                 "mlv2.req": b"ML2QREQ",
                 "core.bin": b"MLCRCORE",
                 "MenuTouchFull.mod": b"SMODMTF",
@@ -219,6 +221,30 @@ class RehearsalTests(unittest.TestCase):
         rc, text = self.rehearse()
         self.assert_failed_at(rc, text, "joint-package", "/usr/bin/im.elf")
         self.assertRegex(text, r"\| backup-etc +\| NOT RUN +\|")
+
+    def test_a_package_that_overfills_tmp_bt_fails_before_the_install(self) -> None:
+        # The static guard's size, in the package that filled the emulated camera's /tmp_bt.
+        self.parts.guard = b"G" * 620_732
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "tmp-bt-fit", "1048576")
+        self.assertRegex(text, r"\| joint-package +\| PASS +\|")
+        self.assertRegex(text, r"\| inert-install +\| NOT RUN +\|")
+
+    @unittest.skipUnless(
+        shutil.which("arm-linux-gnueabi-gcc"), "needs the ARM toolchain on PATH"
+    )
+    def test_the_real_build_fails_without_the_cameras_libc(self) -> None:
+        dest = self.out / "run" / "build"
+        dest.parent.mkdir()
+        missing = str(self.out / "absent" / "libc-2.11.2.so")
+        with (
+            mock.patch.dict(os.environ, {"SPEC65_COMPACT_LIBC": missing}),
+            self.assertRaisesRegex(
+                rehearsal.StepFailed, f"MLV2_COMPACT_LIBC.*{missing}"
+            ),
+        ):
+            rehearsal.RealParts(self.out).build(dest)
+        self.assertFalse(dest.exists())
 
     def test_a_failed_shim_check_fails_the_run(self) -> None:
         self.parts.shim_lines[0] = self.parts.shim_lines[0].replace("PASS", "FAIL")

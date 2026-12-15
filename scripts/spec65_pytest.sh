@@ -18,9 +18,25 @@
 #   exists, or any other deselection, fails the step.
 # - Puts the ARM cross toolchain on PATH first: without it the ARM-built tests
 #   skip, and the baseline in check.toml was measured with it.
+# - Names the camera's libc for the joint build (SPEC65_COMPACT_LIBC) and hides
+#   any QEMU build on this PC, both below.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
 
 SPEC65_ROOT=$REPO_ROOT
+
+# The libc-2.11.2.so of the ILCE-6400 FW 2.00 dump, with its ld-linux.so.3 in
+# the same folder; never in git. Set SPEC65_COMPACT_LIBC to use another copy.
+# Joint builds get it as MLV2_COMPACT_LIBC (build_wsl.sh checks both hashes).
+# It has its own name so that other builds do not pick it up.
+export SPEC65_COMPACT_LIBC=${SPEC65_COMPACT_LIBC:-$HOME/Claude-Code/_scratch/a6400-office/spec31/qemu/libc/libc-2.11.2.so}
+
+# The tests that need a patched QEMU look in these two, or in
+# ~/sony-a6400-qemu-11.1.3. The baseline in check.toml was measured without a
+# QEMU build, and the one ticket #72 left in the home folder is an ILCE-6400
+# build that 19 of them fail on. So the check names a folder that never exists,
+# whatever is in the home folder, and they skip as in the baseline.
+export A6400_QEMU_DIR=$SPEC65_ROOT/artifacts/spec65-check/no-qemu-build
+export A6400_QEMU_BUILD=$A6400_QEMU_DIR
 
 # Every test-level node ID that fails at base (475d1fb33, cad-doctor, ticket
 # #66) when its file runs on its own, outside spec #65. 8 IDs; the reason

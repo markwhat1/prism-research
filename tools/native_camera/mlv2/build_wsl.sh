@@ -4,6 +4,10 @@
 # MLV2_ILCE6400_FORM=joint (ilce_6400 only; unset or standalone is the default) builds the joint SD boot
 # form: the hook fires only inside /setting/a6400_usb_debugd.elf, and MLV2.TAR also carries WiFiSync.mod,
 # built from this tree's mods/wifisync and packed with the auto-on flag.
+# The joint form needs MLV2_COMPACT_LIBC: this camera's libc-2.11.2.so (ILCE-6400 FW 2.00, /lib in
+# nflasha7), with its ld-linux.so.3 in the same folder. Both are checked by SHA-256, and the package takes
+# only the small guard linked against them: the static guard does not fit the camera's 1 MiB /tmp_bt.
+# Every other build may set MLV2_COMPACT_LIBC for its small guard, and takes the static one without a libc.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 usage() {
@@ -38,6 +42,27 @@ fi
 if [[ "$FORM" == joint && "${CI_SKIP_SYSROOT:-0}" == 1 ]]; then
     echo "MLV2_ILCE6400_FORM=joint builds the SD companions, which CI_SKIP_SYSROOT=1 skips" >&2
     exit 2
+fi
+# What the small guard links against. libc-2.11.2.so refers to symbols of its own ld-linux.so.3, so the
+# joint form names both; the linker script beside them in some setups is not needed.
+compact_libs=()
+if [[ "$FORM" == joint ]]; then
+    if [[ -z "${MLV2_COMPACT_LIBC:-}" ]]; then
+        echo "MLV2_ILCE6400_FORM=joint needs MLV2_COMPACT_LIBC=/path/to/this camera's libc-2.11.2.so" \
+            "(with its ld-linux.so.3 beside it)" >&2
+        exit 2
+    fi
+    compact_libs=("$MLV2_COMPACT_LIBC" "$(dirname "$MLV2_COMPACT_LIBC")/ld-linux.so.3")
+    compact_shas=(2b294f4c256aebb2746cacddefc39c33c448a0d7f18c2813daa54109c445b910
+        bea521ec613680aae1f9237ccdec52b79169b079969f184d62b3e7f6b1ee5246)
+    for i in 0 1; do
+        if [[ ! -f "${compact_libs[i]}" ]] ||
+            ! sha256sum < "${compact_libs[i]}" | grep -q "^${compact_shas[i]} "; then
+            echo "MLV2_COMPACT_LIBC: ${compact_libs[i]} is missing or is not the ILCE-6400 FW 2.00 file" \
+                "(sha256 ${compact_shas[i]})" >&2
+            exit 2
+        fi
+    done
 fi
 if [[ "$TARGET" == "rx100m7" ]]; then
     if [[ -z "$phase_b_archive" ]]; then
@@ -186,6 +211,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" ]]; then
         done
     fi
     if [[ -n "$COMPACT_LIBC" && -f "$COMPACT_LIBC" ]]; then
+        [[ ${#compact_libs[@]} -gt 0 ]] || compact_libs=("$COMPACT_LIBC")
         mkdir -p "$OUT/companion"
         "$CC" -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=softfp \
             -nostdlib -fno-stack-protector \
@@ -194,7 +220,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" ]]; then
             "${target_defs[@]}" \
             -Wl,-e,_start,-z,defs,-z,max-page-size=4096,--dynamic-linker=/lib/ld-linux.so.3,--build-id=none,--hash-style=both \
             tools/native_camera/probe_start.S "$D/mlv2_guard.c" \
-            "$COMPACT_LIBC" -lgcc \
+            "${compact_libs[@]}" -lgcc \
             -o "$OUT/companion/mlv2_guard_compact.elf"
         arm-linux-gnueabi-strip -s "$OUT/companion/mlv2_guard_compact.elf"
     fi

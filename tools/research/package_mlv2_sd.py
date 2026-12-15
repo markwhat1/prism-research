@@ -11,6 +11,28 @@ from project_paths import PROJECT_ROOT
 
 SMOD_MAGIC = 0x444F4D53
 SMOD_V2_FLAG_AUTO_ON = 8
+# The ILCE-6400 FW 2.00 firmware mounts /tmp_bt itself, at 1 MiB, and the worker unpacks there.
+TMP_BT_BYTES = 1024 * 1024
+PAGE_BYTES = 4096
+
+
+def _tmpfs_pages(size: int) -> int:
+    """Pages a tmpfs file takes on the camera's kernel 3.0.27: whole pages, and past 16 of them its
+    index pages, which kernels before 3.1 also charge to the mount."""
+    pages = -(-size // PAGE_BYTES)
+    return pages + (1 + -(-pages // 1024) if pages > 16 else 0)
+
+
+def tmp_bt_peak(archive: bytes) -> int:
+    """Peak bytes of /tmp_bt that sd_boot_ilce6400.sh uses to unpack this MLV2.TAR.
+
+    The peak is the end of the unpack, when card.tar still lies beside all its members. The worker's own
+    receipt and check.log are counted as one page each. Anything else the firmware keeps there is not.
+    """
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as card:
+        sizes = [member.size for member in card.getmembers() if member.isfile()]
+    worker_files = 2
+    return PAGE_BYTES * (_tmpfs_pages(len(archive)) + sum(map(_tmpfs_pages, sizes)) + worker_files)
 
 
 def read_auto_on_wifisync(path: Path) -> bytes:
@@ -45,7 +67,8 @@ def build_mlv2_sd_package(
     """Write card/MLV2.TAR and companion/mlv2_sd_boot.sh for one build.
 
     wifisync_auto_on selects the joint ILCE-6400 form (MLV2_ILCE6400_FORM=joint in build_wsl.sh): the
-    default bundle with its pinned assets, then that file as WiFiSync.mod, within the installer's 1 MiB cap.
+    default bundle with its pinned assets and the small guard only, then that file as WiFiSync.mod, within
+    the installer's 1 MiB cap and with room to unpack in the camera's 1 MiB /tmp_bt.
     """
     norm_target = {
         "a6100": "ilce_6100",
@@ -67,6 +90,11 @@ def build_mlv2_sd_package(
 
     guard_path = build / "companion/mlv2_guard_compact.elf"
     if not guard_path.is_file():
+        if wifisync is not None:
+            raise ValueError(
+                f"No {guard_path}: the joint form needs the small guard, which build_wsl.sh links against the "
+                "camera's libc (MLV2_COMPACT_LIBC); the static guard does not fit /tmp_bt"
+            )
         guard_path = build / "mlv2_guard_arm"
     members = {
         "guard": guard_path.read_bytes(),
@@ -141,6 +169,12 @@ def build_mlv2_sd_package(
 
         if len(payload) > MAX_CARD_ARCHIVE:
             raise ValueError(f"Joint SD archive is {len(payload)} B; the installer takes at most {MAX_CARD_ARCHIVE} B")
+        peak = tmp_bt_peak(payload)
+        if peak > TMP_BT_BYTES:
+            raise ValueError(
+                f"Joint SD archive needs {peak} B of /tmp_bt to unpack; the camera mounts it at {TMP_BT_BYTES} B "
+                f"(guard {len(members['guard'])} B, archive {len(payload)} B)"
+            )
 
     if norm_target == "ilce_7rm4a":
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce7rm4a.sh"
