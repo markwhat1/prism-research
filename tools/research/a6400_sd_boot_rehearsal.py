@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -363,12 +364,24 @@ class RealParts:
 # Host model of the preload hook.
 
 
+def marker_is_absent(marker: Path) -> bool:
+    """The hook's ``access(DISABLE_FLAG, F_OK) == -ENOENT``: a lookup that fails any other way is not absence.
+
+    ``Path.exists()`` is no model of it: it reports some failed lookups, such as ELOOP, as absent.
+    """
+    try:
+        os.stat(marker)
+    except OSError as exc:
+        return exc.errno == errno.ENOENT
+    return False
+
+
 def hook_would_launch(camera: Path, exe: str = DEBUGGER_EXE) -> bool:
     """The joint hook's launch predicate (``sd_boot_hook.c`` ``launch()``, the ``#else`` branch).
 
     The hook is loaded when ``/etc/ld.so.preload`` names it and the file exists. It starts the worker
-    only inside the USB debugger, as root (taken as given), while ``/setting/disable_sd_boot`` does not
-    exist and ``/setting/mlv2_sd_boot.sh`` is readable.
+    only inside the USB debugger, as root (taken as given), while the lookup of
+    ``/setting/disable_sd_boot`` fails with ENOENT and ``/setting/mlv2_sd_boot.sh`` is readable.
     """
     setting = camera / "setting"
     preload = camera / "etc/ld.so.preload"
@@ -380,7 +393,7 @@ def hook_would_launch(camera: Path, exe: str = DEBUGGER_EXE) -> bool:
     return (
         loaded
         and exe == DEBUGGER_EXE
-        and not (setting / "disable_sd_boot").exists()
+        and marker_is_absent(setting / "disable_sd_boot")
         and os.access(setting / installer.SCRIPT_NAME, os.R_OK)
     )
 

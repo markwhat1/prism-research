@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import shutil
 import struct
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -312,6 +314,53 @@ class RehearsalTests(unittest.TestCase):
         rc, text = self.fake_exec(camera, unlock)
         self.assertEqual((rc, text), (0, f"{installer.UNLOCK_TAG}:{nonce}:OK\n"))
         self.assertEqual(list((camera / "tmp_bt").iterdir()), [])
+
+    def test_the_hook_model_launches_only_when_the_marker_lookup_gives_enoent(
+        self,
+    ) -> None:
+        camera = self.out / "camera"
+        (camera / "setting").mkdir(parents=True)
+        (camera / "etc").mkdir()
+        (camera / "etc/ld.so.preload").write_bytes(DEBUGGER_LINE + HOOK_LINE)
+        for name in (installer.HOOK_NAME, installer.SCRIPT_NAME):
+            (camera / "setting" / name).write_bytes(b"x")
+        marker = camera / "setting/disable_sd_boot"
+        self.assertTrue(rehearsal.hook_would_launch(camera))
+        marker.write_bytes(b"1\n")
+        self.assertFalse(rehearsal.hook_would_launch(camera))
+        # A lookup this PC really fails with ELOOP: no marker was found, and still no launch.
+        marker.unlink()
+        marker.symlink_to(marker.name)
+        with self.assertRaises(OSError) as caught:
+            os.stat(marker)
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertFalse(rehearsal.hook_would_launch(camera))
+        marker.unlink()
+        # The errors a damaged or unreadable /setting gives, for the marker's lookup alone.
+        real_stat = os.stat
+        lookups: list[int] = []
+
+        def failing_stat(code: int) -> Callable[..., os.stat_result]:
+            def stat(path: Path, **kwargs: bool) -> os.stat_result:
+                if path == marker:
+                    lookups.append(code)
+                    raise OSError(code, os.strerror(code))
+                return real_stat(path, **kwargs)
+
+            return stat
+
+        for code, launches in (
+            (errno.EIO, False),
+            (errno.EACCES, False),
+            (errno.ENOTDIR, False),
+            (errno.ENOENT, True),
+        ):
+            with (
+                self.subTest(errno=errno.errorcode[code]),
+                mock.patch("os.stat", failing_stat(code)),
+            ):
+                self.assertIs(rehearsal.hook_would_launch(camera), launches)
+                self.assertEqual(lookups[-1:], [code])
 
     def test_out_under_tmp_or_tracked_folders_is_refused(self) -> None:
         for bad in ("/tmp/rehearsal", str(PROJECT_ROOT / "docs" / "rehearsal")):
