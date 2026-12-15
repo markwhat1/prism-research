@@ -8,12 +8,14 @@
 # skipped, 60 deselected (the 60 IDs that fail at base) in 464 s; [run]
 # mlv2 (build, ALL GUARD CASES PASSED, ALL SCENARIOS PASSED) and wifisync-host
 # (checks=528 failures=0) passed. Measured serially, with the ARM toolchain on PATH.
+# These numbers predate ticket #74, which runs 52 of those 60 (the WiFiSync AP
+# tests) and leaves 8 deselected; the next full run replaces them.
 #
 # Workers run `check.py quick --base spec/65-autostart`; the coordinator runs
 # `check.py full`, which is spec65_check_full.sh (structural checks and pytest
 # over tests/) and then each [run] suite once.
 base = "main"
-# The picked test files, minus the script-style suites, with the 60 tests that
+# The picked test files, minus the script-style suites, with the 8 tests that
 # fail at base deselected by exact node ID (SPEC65_BASELINE_DESELECT in the
 # script, each with its reason).
 quick = "bash scripts/spec65_pytest.sh"

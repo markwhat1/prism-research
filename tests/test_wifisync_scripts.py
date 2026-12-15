@@ -19,6 +19,17 @@ sys.path.insert(0, str(ROOT))
 MOD = ROOT / "mods" / "wifisync"
 SCRIPT = MOD / "wifisync_ap.sh"
 CFG = MOD / "wifisync.cfg"
+SYSTEM_BIN_PATH = "/usr/bin:/bin"
+# Start of the sandbox's `rm`: it refuses, and records, any path outside the test's own tree.
+RM_ONLY_IN_SANDBOX = """for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *..*) echo "rm_refused $arg" >> "$T/calls"; exit 1 ;;
+    "$T"/*) ;;
+    *) echo "rm_refused $arg" >> "$T/calls"; exit 1 ;;
+  esac
+done
+"""
 
 
 class WifiSyncScriptTest(unittest.TestCase):
@@ -436,9 +447,14 @@ down""", modules="bcmdhd 1 0 - Live 0x0\nmmcioWrapper 1 0 - Live 0x0\n")
         bindir = self.root / "bin"
         bindir.mkdir()
         for tool in ("cat", "chmod", "grep", "mv", "rm"):
-            src = Path(shutil.which(tool)).as_posix()
+            # The system binary itself: a shell's PATH may start with a wrapper (an rm guard) that
+            # re-execs the next `rm` on PATH, which here would be this wrapper again.
+            found = shutil.which(tool, path=SYSTEM_BIN_PATH) or shutil.which(tool)
+            assert found is not None, tool
+            src = Path(found).as_posix()
             wrapper = bindir / tool
-            wrapper.write_text(f'#!/bin/sh\nexec "{src}" "$@"\n', encoding="utf-8", newline="\n")
+            check = RM_ONLY_IN_SANDBOX if tool == "rm" else ""
+            wrapper.write_text(f'#!/bin/sh\n{check}exec "{src}" "$@"\n', encoding="utf-8", newline="\n")
             wrapper.chmod(0o755)
         if udhcpc_ip is not None:
             self.proc(500, "udhcpc")
@@ -480,7 +496,22 @@ wlan_present() {{ true; }}
 wpa_supplicant() {{ echo "wpa_supplicant" >> "$T/calls"; {start}; }}
 {"force_ap=1; " if action == "up_ap" else ""}up; echo "rc=$?" >> "$T/calls"
 """)
+        self.assertEqual([c for c in calls if c.startswith("rm_refused")], [])
         return int([c for c in calls if c.startswith("rc=")][-1][3:]), calls
+
+    def test_sandbox_rm_refuses_paths_outside_the_test_tree(self) -> None:
+        self.run_up(wpa_starts=True)
+        inside = self.root / "dir" / "inside"
+        inside.write_text("", encoding="utf-8")
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "outside"
+            outside.write_text("", encoding="utf-8")
+            for target in (str(outside), f"{self.root}/../{Path(other).name}/outside"):
+                self.run_ap(f'"$T/bin/rm" -f "{target}" "$T/dir/inside" || true')
+                self.assertTrue(outside.exists(), target)
+                self.assertTrue(inside.exists(), target)
+        self.run_ap('"$T/bin/rm" -f "$T/dir/inside"')
+        self.assertFalse(inside.exists())
 
     def ap_log(self) -> str:
         return (self.root / "dir" / "ap.log").read_text(encoding="utf-8")
