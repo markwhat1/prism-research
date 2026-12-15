@@ -16,7 +16,9 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -186,6 +188,16 @@ class RehearsalTests(unittest.TestCase):
             )
             repaired = self.run_dir() / f"camera-preload-{kind}/etc/ld.so.preload"
             self.assertEqual(repaired.read_bytes(), DEBUGGER_LINE)
+        # The dead run's lock was cleared on its own camera, the only one that ever had the stop hook.
+        self.assertIn("clear-lock with that nonce then exited 0", text)
+        self.assertIn("a stand-in mv stopped it with SIGSTOP", text)
+        cameras = sorted(self.run_dir().glob("camera*"))
+        self.assertIn(self.run_dir() / "camera-dead-run", cameras)
+        for camera in cameras:
+            self.assertFalse((camera / rehearsal.STOP_DIR).exists(), camera)
+            left = list((camera / "etc").glob("*.sdboot_*"))
+            self.assertEqual(len(left), int(camera.name == "camera-dead-run"), left)
+        self.assert_no_worker_left()
         # The images lacked the debugger's pieces, so the result says they were added.
         for name in ("a6400_usb_debugd.elf", "usb_debug_launcher.so", "ld.so.preload"):
             self.assertRegex(text, rf"added .*{name}")
@@ -364,7 +376,209 @@ class RehearsalTests(unittest.TestCase):
         )
         with mock.patch.object(rehearsal, "UNLOCK_SECS", 1.0):
             rc, text = self.rehearse_broken(patch)
-        self.assert_failed_at(rc, text, "inert-install", "a6400_sdboot.lock")
+        # The first install that ends normally is the one after the dead run.
+        self.assert_failed_at(rc, text, "dead-run-lock", "a6400_sdboot.lock")
+
+    def assert_no_worker_left(self) -> None:
+        """No live process has a variable that points into this test's folder, as every worker's do."""
+        left = []
+        for entry in Path("/proc").iterdir():
+            with contextlib.suppress(OSError):
+                if not entry.name.isdigit():
+                    continue
+                if os.fsencode(self.out) in (entry / "environ").read_bytes():
+                    left.append((entry / "cmdline").read_bytes())
+        self.assertEqual(left, [])
+
+    def test_a_broken_lock_or_clear_lock_fails_and_leaves_no_worker(self) -> None:
+        worker = (
+            "real = m.build_worker_script\n"
+            "def build(**kw):\n"
+            "    data = real(**kw)\n"
+            "    assert data.count({0}) == 1\n"
+            "    return data.replace({0}, {1})\n"
+            "m.build_worker_script = build"
+        )
+        evidence = (
+            "real = m.worker_end_evidence\n"
+            "def judge(session, nonce):\n"
+            "    try:\n"
+            "        found = real(session, nonce)\n"
+            "    except m.Refused as exc:\n"
+            "        {}\n"
+            "    {}\n"
+            "m.worker_end_evidence = judge"
+        )
+        refusal = (
+            "real = m.lock_refusal\n"
+            "def why(session):\n"
+            "    text = real(session)\n"
+            "    holder = m.lock_holder(session)\n"
+            "    {}\n"
+            "    return text\n"
+            "m.lock_refusal = why"
+        )
+        unlock = "session.exec(m.unlock_command({}, claimed=True))"
+        for name, patch, why in (
+            (
+                "the worker never reaches the rename",
+                worker.format(
+                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
+                    "b'\\nfail broken\\n'",
+                ),
+                "before its worker came to the preload rename",
+            ),
+            (
+                "an interrupted install reports a plain failure",
+                "m.RC_UNKNOWN = 3",
+                "the stopped install exited 3 and named",
+            ),
+            (
+                "an interrupted install names no nonce",
+                (
+                    "m.print = lambda *a, **kw: print("
+                    "*(str(x).replace('--lock-nonce', '') for x in a), **kw)"
+                ),
+                "the stopped install exited 4 and named []",
+            ),
+            (
+                "the worker leaves out the marker",
+                worker.format(
+                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
+                    "b'\\ncheck_preload_inputs\\n'",
+                ),
+                "/setting differs in",
+            ),
+            (
+                "clear-lock takes a live worker for an ended one",
+                evidence.format("return 'worker_ended (guess)', True", "return found"),
+                "clear-lock exited 0 while worker",
+            ),
+            (
+                "clear-lock refuses without the PID",
+                evidence.format("raise m.Refused('wait')", "return found"),
+                "clear-lock exited 2 while worker",
+            ),
+            (
+                "clear-lock takes the lock, then refuses",
+                evidence.format(f"{unlock.format('nonce')}; raise", "return found"),
+                "the refused clear-lock changed the dead run's lock",
+            ),
+            (
+                "the refused clear-lock runs an exec",
+                evidence.format(
+                    "session.exec(m.stage_command(nonce)); raise", "return found"
+                ),
+                "the refused clear-lock used ['exec']",
+            ),
+            (
+                "an install takes over a dead run's lock by itself",
+                (
+                    "real = m._stage_and_launch\n"
+                    "def stage(session, nonce, uploads):\n"
+                    "    holder = m.lock_holder(session)\n"
+                    f"    if holder: {unlock.format('holder')}\n"
+                    "    return real(session, nonce, uploads)\n"
+                    "m._stage_and_launch = stage"
+                ),
+                "an install against the dead run's lock exited 0",
+            ),
+            (
+                "the refused install does not name the holder",
+                refusal.format("text = 'the installer lock is taken'"),
+                "an install against the dead run's lock exited 2, not 2 with nonce",
+            ),
+            (
+                "the refused install removes the lock",
+                refusal.format(unlock.format("holder")),
+                "the refused install changed the dead run's lock",
+            ),
+            (
+                "the refused install tries twice",
+                refusal.format("session.exec(m.stage_command(holder))"),
+                "the refused install used ['exec', 'exec']",
+            ),
+            (
+                "clear-lock never takes a worker for ended",
+                evidence.format("raise", "raise m.Refused('still runs')"),
+                "clear-lock after the worker died exited 2",
+            ),
+            (
+                "clear-lock says the worker never started",
+                evidence.format("raise", "return 'worker_never_started', True"),
+                "clear-lock after the worker died exited 0, or did not report",
+            ),
+            (
+                "clear-lock reports a receipt that is not there",
+                "m.terminal_receipt = lambda session, nonce: 'INSTALLED'",
+                "clear-lock after the worker died exited 0, or did not report",
+            ),
+            (
+                "clear-lock claims success and does nothing",
+                (
+                    "real = m.CameraSession.exec\n"
+                    "def run(self, command):\n"
+                    "    if m.UNLOCK_TAG not in command: return real(self, command)\n"
+                    "    nonce = m.lock_holder(self)\n"
+                    "    return m.argparse.Namespace("
+                    "status=0, output=f'{m.UNLOCK_TAG}:{nonce}:OK')\n"
+                    "m.CameraSession.exec = run"
+                ),
+                "the installer left ['a6400_sdboot.lock'] in /tmp_bt",
+            ),
+            (
+                "the next install trips over the dead run's file",
+                worker.format(
+                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
+                    (
+                        'b\'\\nfor f in "$ETC_ROOT"/*.sdboot_*; do'
+                        ' [ -e "$f" ] && fail earlier_file; done'
+                        "\\ncheck_preload_inputs\\npublish_marker\\n'"
+                    ),
+                ),
+                "install exited 3",
+            ),
+        ):
+            with (
+                self.subTest(installer=name),
+                mock.patch.object(rehearsal, "UNLOCK_SECS", 2.0),
+            ):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                rc, text = self.rehearse_broken(patch)
+                self.assert_failed_at(rc, text, "dead-run-lock", why)
+                self.assertRegex(text, r"\| inert-install +\| NOT RUN +\|")
+                self.assert_no_worker_left()
+
+    def test_a_stopped_worker_does_not_outlive_the_rehearsal(self) -> None:
+        """Not even a killed rehearsal, whose own clean-up never runs, leaves one behind."""
+        camera = self.out / "camera"
+        camera.mkdir()
+        owner = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(owner.wait)
+        self.addCleanup(owner.kill)
+        rehearsal.arm_worker_stop(camera, owner.pid)
+        (camera / "from").write_text("x", encoding="ascii")
+        env = dict([rehearsal.lock_environment(camera)])
+        env["PATH"] = f"{camera / rehearsal.STOP_DIR}:{rehearsal.SAFE_PATH}"
+        worker = subprocess.Popen(
+            ["sh", "-c", "mv from other && mv other to/etc/ld.so.preload; echo on"],
+            cwd=camera,
+            env=env,
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(worker.communicate)
+        self.addCleanup(worker.kill)
+        _, status = os.waitpid(worker.pid, os.WUNTRACED)
+        self.assertTrue(os.WIFSTOPPED(status), status)
+        # Any other mv went through to the host's, and the stopped worker can be found.
+        self.assertTrue((camera / "other").is_file())
+        self.assertIn(worker.pid, rehearsal.exec_processes(camera))
+        self.assertEqual(rehearsal.exec_processes(self.out / "cam"), [])
+        owner.kill()
+        owner.wait()
+        out, _ = worker.communicate(timeout=30)
+        self.assertEqual((worker.returncode, out), (-signal.SIGKILL, b""))
 
     def test_a_standalone_hook_is_refused_before_anything_runs(self) -> None:
         self.parts.hook = JOINT_HOOK + b"/usr/bin/im.elf\0"

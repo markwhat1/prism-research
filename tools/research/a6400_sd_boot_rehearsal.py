@@ -8,7 +8,8 @@ repository root, on a clean commit:
 One run builds the joint package, checks that it unpacks within the camera's 1 MiB ``/tmp_bt``, extracts
 ``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
 (vfat ``/etc``) with ``7z``, and takes the trees through the camera test: ``backup-etc``, the backup
-receipt gate, an inert install, marker removal, starts without and with the card, the two-strike stop
+receipt gate, the lock left by an install whose worker died (on its own copy of the trees), an inert
+install, marker removal, starts without and with the card, the two-strike stop
 and its supervised reset, the strike clear, log rotation, the repair of an empty and of a missing
 ``/etc/ld.so.preload`` (each on its own copy of the trees) and uninstall. It then runs the WiFiSync
 adapter shim (``autostart_no_cfg``) and the Unicorn core test (auto-on). The installer runs through its
@@ -71,6 +72,12 @@ WIFISYNC_AUTO_ON_FLAGS = 0x2C
 INSTALLER_COMMAND = (sys.executable, "-m", "tools.research.a6400_sd_boot_install")
 # The worker writes its receipt before it gives up the lock, so a run can return first.
 UNLOCK_SECS = 10.0
+# A camera folder that holds this subfolder gets its ``mv`` (STOP_MV) ahead of the host's. Only the
+# dead-run-lock step makes one, on its own copy, and it removes it once the worker is stopped.
+STOP_DIR = "stop-worker"
+STOP_SECS = 60.0
+KILL_SECS = 10.0
+COMPANIONS = {installer.HOOK_NAME, installer.SCRIPT_NAME, installer.READER_NAME}
 DEBUGGER_EXE = installer.DEBUGGER_EXE
 DEBUGGER_LINE = installer.DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"
 CLEAR_SECS = 60
@@ -122,6 +129,11 @@ STAND_INS = (
     ),
     "BusyBox: the host's dash and coreutils, limited to applets the camera has",
     (
+        "the dead install worker: a stand-in mv stopped it with SIGSTOP just before its rename onto "
+        "/etc/ld.so.preload, the installer was ended with SIGTERM, and the worker was then killed with "
+        "SIGKILL; its process entry was this PC's /proc, and a worker that dies anywhere else was not tried"
+    ),
+    (
         "the damaged preload: a file emptied or removed on this PC while the fake debugger still answers; "
         "a camera restarted with such a file does not start the debugger, and this repair cannot reach it"
     ),
@@ -154,10 +166,66 @@ _SAVED_PRELOAD = re.compile(
     r"^original /etc/ld\.so\.preload saved as (.+) \(\d+ bytes, sha256 ([0-9a-f]{64})\)$",
     re.MULTILINE,
 )
+# The command a person copies from a run that did not give up its lock, or was refused by one.
+_CLEAR_LOCK = re.compile(r"--mode clear-lock --lock-nonce ([0-9a-f]{32})(?![0-9a-f])")
 _INFO = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\n"
     "transport=usb_extcmd\ntransports=usb_extcmd,a6400_dbg\nfeature=0x23\n"
 )
+
+
+# The worker's last step before its rename onto ld.so.preload ends here: it is stopped, as if it hung,
+# and this process waits beside it. When the rehearsal is gone it kills the worker, so that not even a
+# killed rehearsal leaves a stopped process behind.
+STOP_MV = """#!/bin/sh
+for target; do :; done
+case "$target" in
+*/etc/ld.so.preload)
+    worker=$PPID
+    kill -STOP "$worker"
+    while [ -d "/proc/$worker" ] && [ -d /proc/{owner} ]; do sleep 0.2; done
+    kill -KILL "$worker" 2>/dev/null
+    exit 1 ;;
+esac
+exec /usr/bin/mv "$@"
+"""
+
+
+def arm_worker_stop(camera: Path, owner: int) -> None:
+    """The next worker on ``camera`` stops before it renames the preload, for as long as ``owner`` lives."""
+    folder = camera / STOP_DIR
+    folder.mkdir()
+    (folder / "mv").write_text(STOP_MV.format(owner=owner), encoding="ascii")
+    (folder / "mv").chmod(0o755)
+
+
+def lock_environment(camera: Path) -> tuple[str, str]:
+    """The variable that only ``_fake_exec`` sets, and to a path inside this one camera folder."""
+    return "MLV2_TEST_LOCK", str(camera / installer.LOCK_PATH.lstrip("/"))
+
+
+def exec_processes(camera: Path) -> list[int]:
+    """The live processes that a fake exec on ``camera`` started, stopped ones included."""
+    mark = "=".join(lock_environment(camera)).encode()
+    found = []
+    for entry in Path("/proc").iterdir():
+        # A process may end while it is looked at, and another user's cannot be read.
+        with contextlib.suppress(OSError):
+            if entry.name.isdigit() and mark in (entry / "environ").read_bytes().split(
+                b"\0"
+            ):
+                found.append(int(entry.name))
+    return found
+
+
+def kill_exec_processes(camera: Path) -> None:
+    deadline = time.monotonic() + KILL_SECS
+    while left := exec_processes(camera):
+        expect(time.monotonic() < deadline, f"processes {left} outlived SIGKILL")
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
 
 
 def _fake_exec(camera: Path, command: str) -> int:
@@ -189,8 +257,10 @@ def _fake_exec(camera: Path, command: str) -> int:
         "MLV2_TEST_STAGE_DIR": str(stage),
         "MLV2_TEST_DONE_FILE": str(camera / paths["done"].lstrip("/")),
         "MLV2_TEST_OUT_LOG": str(stage / "worker.log"),
-        "MLV2_TEST_LOCK": str(camera / installer.LOCK_PATH.lstrip("/")),
+        **dict([lock_environment(camera)]),
     }
+    if (camera / STOP_DIR).is_dir():
+        env["PATH"] = f"{camera / STOP_DIR}:{SAFE_PATH}"
     # This PC has no /bin/busybox: its own tools stand in, as MLV2_TEST_NO_BUSYBOX does in the worker.
     local = _CAMERA_PATH.sub(
         lambda m: f"{camera}/{m.group(1)}", command.replace("/bin/busybox ", "")
@@ -473,6 +543,11 @@ class Rehearsal:
             Step("trees", "Copy /setting and /etc from the flash images", self.trees),
             Step("backup-etc", "backup-etc on a synthetic partition", self.backup),
             Step("receipt-gate", "Install without the receipt is refused", self.gate),
+            Step(
+                "dead-run-lock",
+                "The lock of a dead install is cleared, then an install succeeds",
+                self.dead_run_lock,
+            ),
             Step("inert-install", "Inert install with the receipt", self.install),
             Step("inert-hook", "The marker keeps the hook from launching", self.inert),
             Step("marker-removal", "Marker removal arms the hook", self.arm),
@@ -536,19 +611,22 @@ class Rehearsal:
             json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
         ]
 
+    def installer_argv(self, camera: Path, *args: str) -> list[str]:
+        return [
+            *INSTALLER_COMMAND,
+            *args,
+            *OWNER_FLAGS,
+            "--transport",
+            "debugger",
+            "--debugger-cmd",
+            shlex.join(self.prefix(camera)),
+            "--yes",
+        ]
+
     def installer(self, camera: Path, *args: str) -> tuple[int, str]:
         """One installer run on ``camera``. After exit 0 its worker must have given up the lock."""
         proc = subprocess.run(
-            [
-                *INSTALLER_COMMAND,
-                *args,
-                *OWNER_FLAGS,
-                "--transport",
-                "debugger",
-                "--debugger-cmd",
-                shlex.join(self.prefix(camera)),
-                "--yes",
-            ],
+            self.installer_argv(camera, *args),
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -803,9 +881,8 @@ class Rehearsal:
             got = tree_changes(old, new)
             expect(got == want, f"{name} differs in {sorted(got)}, not {sorted(want)}")
 
-    def install(self) -> list[str]:
-        rc, text = self.installer(
-            self.camera,
+    def install_args(self, out_name: str) -> list[str]:
+        return [
             "--mode",
             "install",
             "--build",
@@ -814,8 +891,17 @@ class Rehearsal:
             "--backup-receipt",
             str(self.receipt),
             "--output-dir",
-            str(self.installer_out / "install"),
-        )
+            str(self.installer_out / out_name),
+        ]
+
+    def install_on(
+        self, camera: Path, out_name: str, leftovers: set[str]
+    ) -> tuple[tuple[str, str], bytes]:
+        """A whole inert install, checked. Returns the saved original's path and SHA-256, and the new preload.
+
+        ``leftovers`` are the files in ``/etc`` that an earlier, broken run may have left there.
+        """
+        rc, text = self.installer(camera, *self.install_args(out_name))
         expect(
             rc == 0 and '"installed_inert"' in text,
             f"install exited {rc}: {text[-900:]}",
@@ -825,33 +911,167 @@ class Rehearsal:
             len(saved) == 1,
             f"the install printed {len(saved)} saved-original lines, not 1",
         )
-        self.saved_preload = saved[0]
-        companions = {installer.HOOK_NAME, installer.SCRIPT_NAME, installer.READER_NAME}
         self.expect_trees(
-            self.camera,
+            camera,
             self.before,
-            companions | {"disable_sd_boot"},
-            {"ld.so.preload", "ld.so.preload.stock_bak"},
+            COMPANIONS | {"disable_sd_boot"},
+            {"ld.so.preload", "ld.so.preload.stock_bak"} | leftovers,
         )
-        for name in companions:
-            got = sha256_file(self.setting / name)
+        for name in COMPANIONS:
+            got = sha256_file(camera / "setting" / name)
             expect(
                 got == self.artifacts[f"companion/{name}"],
                 f"/setting/{name} has sha256 {got}",
             )
         before = self.preload["before the install"]
-        after = (self.etc / "ld.so.preload").read_bytes()
-        self.preload["after the install"] = after
+        after = (camera / "etc/ld.so.preload").read_bytes()
         want = before + (b"" if before.endswith(b"\n") else b"\n")
         want += installer.PRELOAD_ENTRY.encode("ascii") + b"\n"
         expect(after == want, f"ld.so.preload holds {after!r}, not {want!r}")
         expect(
-            (self.etc / "ld.so.preload.stock_bak").read_bytes() == before,
+            (camera / "etc/ld.so.preload.stock_bak").read_bytes() == before,
             "ld.so.preload.stock_bak is not the preload from before the install",
         )
+        return saved[0], after
+
+    def install(self) -> list[str]:
+        self.saved_preload, after = self.install_on(self.camera, "install", set())
+        self.preload["after the install"] = after
         return [
             "three companions, the marker and one added preload line; nothing else changed"
         ]
+
+    def dead_run_lock(self) -> list[str]:
+        """An install whose worker hangs and dies, on its own copy of the camera that has no install yet."""
+        camera = self.run_dir / "camera-dead-run"
+        shutil.copytree(self.camera, camera)
+        arm_worker_stop(camera, os.getpid())
+        install = subprocess.Popen(
+            self.installer_argv(camera, *self.install_args("dead-run-install")),
+            cwd=PROJECT_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            return self.stop_and_clear(camera, install)
+        finally:
+            # First what could still start a worker, then every worker.
+            if install.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(install.pid, signal.SIGKILL)
+                install.communicate()
+            kill_exec_processes(camera)
+
+    def stop_and_clear(self, camera: Path, install: subprocess.Popen[str]) -> list[str]:
+        nonce, pid = self.wait_for_stopped_worker(camera, install)
+        shutil.rmtree(camera / STOP_DIR)
+        install.terminate()
+        text, _ = install.communicate(timeout=120)
+        named = set(_CLEAR_LOCK.findall(text))
+        expect(
+            install.returncode == installer.RC_UNKNOWN and named == {nonce},
+            f"the stopped install exited {install.returncode} and named {sorted(named)} for clear-lock, "
+            f"not 4 and {nonce}: {text[-900:]}",
+        )
+        # Everything but the rename: the preload is the old one and its candidate lies beside it.
+        candidate = f"ld.so.preload.sdboot_{nonce}.new"
+        self.expect_trees(
+            camera,
+            self.before,
+            COMPANIONS | {"disable_sd_boot"},
+            {"ld.so.preload.stock_bak", candidate},
+        )
+        lock = camera / installer.LOCK_PATH.lstrip("/")
+        held = tree_hashes(lock)
+
+        clear = ["--mode", "clear-lock", "--lock-nonce", nonce, "--output-dir"]
+        calls = len(self.calls(camera))
+        rc, text = self.installer(
+            camera, *clear, str(self.installer_out / "dead-run-clear-live")
+        )
+        expect(
+            rc == installer.RC_REFUSED and f"still runs as PID {pid} " in text,
+            f"clear-lock exited {rc} while worker {pid} lived, not 2 with its PID: {text[-900:]}",
+        )
+        self.expect_held(lock, held, "the refused clear-lock")
+        self.expect_calls(camera, calls, [], "the refused clear-lock")
+
+        kill_exec_processes(camera)
+        calls = len(self.calls(camera))
+        rc, text = self.installer(camera, *self.install_args("dead-run-refused"))
+        expect(
+            rc == installer.RC_REFUSED
+            and f"run {nonce} holds the installer lock" in text
+            and set(_CLEAR_LOCK.findall(text)) == {nonce},
+            f"an install against the dead run's lock exited {rc}, not 2 with nonce {nonce}: {text[-900:]}",
+        )
+        self.expect_held(lock, held, "the refused install")
+        # Its one exec is the try for the lock.
+        self.expect_calls(camera, calls, ["exec"], "the refused install")
+
+        rc, text = self.installer(
+            camera, *clear, str(self.installer_out / "dead-run-clear")
+        )
+        expect(
+            rc == 0
+            and '"status": "lock_cleared"' in text
+            and '"evidence": "worker_ended (' in text
+            and '"receipt_of_that_run": null' in text,
+            f"clear-lock after the worker died exited {rc}, or did not report an ended worker without a "
+            f"receipt: {text[-900:]}",
+        )
+        self.install_on(camera, "dead-run-install-again", {candidate})
+        return [
+            (
+                "an install stopped before its preload rename exited 4 and named its nonce; clear-lock refused "
+                "with exit 2 while that worker was alive; with the worker dead a new install was refused with "
+                "exit 2 and named the same nonce"
+            ),
+            (
+                "clear-lock with that nonce then exited 0 and the next install succeeded; the dead run's unused "
+                "preload candidate stayed in /etc"
+            ),
+        ]
+
+    def wait_for_stopped_worker(
+        self, camera: Path, install: subprocess.Popen[str]
+    ) -> tuple[str, int]:
+        """The nonce in the lock and the PID its worker claimed there, once that process is stopped."""
+        lock = camera / installer.LOCK_PATH.lstrip("/")
+        deadline = time.monotonic() + STOP_SECS
+        while True:
+            # Any of these can be missing until the worker has come that far.
+            with contextlib.suppress(OSError, ValueError):
+                nonce = (lock / "nonce").read_text(encoding="ascii").strip()
+                claim = (lock / f"worker.{nonce}").read_text(encoding="ascii")
+                pid, start_time = (int(part) for part in claim.split())
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                fields = stat.rpartition(")")[2].split()
+                if fields[0] == "T" and int(fields[19]) == start_time:
+                    return nonce, pid
+            if install.poll() is not None:
+                text, _ = install.communicate()
+                raise StepFailed(
+                    f"the install exited {install.returncode} before its worker came to the preload "
+                    f"rename: {text[-900:]}"
+                )
+            expect(time.monotonic() < deadline, "no worker came to the preload rename")
+            time.sleep(0.05)
+
+    def expect_held(self, lock: Path, held: dict[str, str], who: str) -> None:
+        now = tree_hashes(lock) if lock.is_dir() else {}
+        expect(
+            now == held,
+            f"{who} changed the dead run's lock: {sorted(held)}, {sorted(now)}",
+        )
+
+    def expect_calls(self, camera: Path, since: int, want: list[str], who: str) -> None:
+        """Apart from ``info`` and ``read``, the debugger was asked for exactly ``want``."""
+        used = [call[0] for call in self.calls(camera)[since:]]
+        got = [name for name in used if name not in ("info", "read")]
+        expect(got == want, f"{who} used {got} besides info and read, not {want}")
 
     def inert(self) -> list[str]:
         expect(
