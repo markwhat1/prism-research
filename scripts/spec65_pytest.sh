@@ -22,10 +22,77 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
 
 SPEC65_ROOT=$REPO_ROOT
 
-# Both fail on Unicorn `Unhandled syscall 19` at 475d1fb33, outside spec #65.
+# Every test-level node ID that fails at base (475d1fb33, cad-doctor, ticket
+# #66) when its file runs on its own, outside spec #65. 60 IDs; the reason
+# heads each group.
 SPEC65_BASELINE_DESELECT=(
+    # Unicorn harness: unhandled lseek (syscall 19, 0x13) from the ARM-built mod
+    # code. These run only with arm-linux-gnueabi-gcc on PATH and skip without.
     "tests/test_mlv2_excl_and_composable.py::TestCine422BitrateBoostAndDcv::test_cine422_and_bitrate_boost_composable_both_orders"
     "tests/test_mlv2_excl_and_composable.py::TestCine422BitrateBoostAndDcv::test_cine422_dcv_own_mount_preserves_foreign_bind_mount"
+    "tests/test_open_gate_32_mod.py::TestOpenGateModPackagingAndSyntheticUnicorn::test_full_smnu_matrix_and_relocatability_at_two_bases"
+    "tests/test_open_gate_32_mod.py::TestOpenGateModPackagingAndSyntheticUnicorn::test_ilce_6100_build_refuses_other_bodies"
+    "tests/test_bitrate_boost_mod.py::TestBitrateBoostMutation::test_wrong_address_builds_write_nothing"
+    "tests/test_movie_nr_mod.py::TestMovieNrMutation::test_wrong_camshadow_slot_build_writes_nothing"
+    "tests/test_movie_nr_mod.py::TestMovieNrMutation::test_wrong_got_slot_build_writes_nothing"
+    # Host ffmpeg 6.1.1 decodes the clip as 875000 us; the test expects 1000000.
+    "tests/test_verify_open_gate.py::OpenGateTests::test_decodes_all_frames_of_a_square_pixel_3_to_2_clip"
+    # Environment: Claude Code's rm-guard is the first rm on PATH in a Claude
+    # shell. The test's sandbox `rm` wrapper execs it, the guard execs the next
+    # rm on the sandbox PATH (that same wrapper), and each run hits its 30 s
+    # timeout. They pass where no rm-guard is on PATH.
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_bw_cap_refused_even_down_brings_the_chip_back_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_bw_cap_refused_while_up_is_set_down_then_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_association_that_never_completes_fails_fast"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_dhcp_wait_gets_only_what_the_association_left"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_joined_with_an_address_is_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_uses_busyboxs_udhcpc_applet"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_with_static_ip_needs_no_dhcp_client"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_without_an_address_fails_and_stops_udhcpc"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_sta_without_wpa_cli_unconfirmed_fails"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_ap_brings_the_ap_up_whatever_the_config_says"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_fails_without_wpa_supplicant"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_says_which_tuning_was_not_applied"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_starts_new_logs"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_succeeds_with_wpa_supplicant"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_tunes_buffers_and_says_so"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_with_wpa_cli_asks_it_as_before"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_with_wpa_cli_still_logs_a_wait_that_ran_out"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_without_wpa_cli_needs_the_daemon_alive"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_without_wpa_cli_reads_operstate"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_without_wpa_cli_reads_the_supplicant_log"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_up_without_wpa_cli_unconfirmed_is_not_a_failure"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_width_20_narrows_bw_cap_to_20"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_width_40_narrows_bw_cap_before_the_ap_starts"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_width_80_leaves_the_chips_bw_cap_alone"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_width_80_undoes_a_narrowing_left_by_an_earlier_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApBehaviourTest::test_width_80_without_a_bw_cap_answer_changes_nothing"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_bw_cap_refused_even_down_brings_the_chip_back_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_bw_cap_refused_while_up_is_set_down_then_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_association_that_never_completes_fails_fast"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_dhcp_wait_gets_only_what_the_association_left"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_joined_with_an_address_is_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_uses_busyboxs_udhcpc_applet"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_with_static_ip_needs_no_dhcp_client"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_without_an_address_fails_and_stops_udhcpc"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_sta_without_wpa_cli_unconfirmed_fails"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_ap_brings_the_ap_up_whatever_the_config_says"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_fails_without_wpa_supplicant"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_says_which_tuning_was_not_applied"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_starts_new_logs"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_succeeds_with_wpa_supplicant"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_tunes_buffers_and_says_so"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_with_wpa_cli_asks_it_as_before"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_with_wpa_cli_still_logs_a_wait_that_ran_out"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_without_wpa_cli_needs_the_daemon_alive"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_without_wpa_cli_reads_operstate"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_without_wpa_cli_reads_the_supplicant_log"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_up_without_wpa_cli_unconfirmed_is_not_a_failure"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_width_20_narrows_bw_cap_to_20"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_width_40_narrows_bw_cap_before_the_ap_starts"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_width_80_leaves_the_chips_bw_cap_alone"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_width_80_undoes_a_narrowing_left_by_an_earlier_up"
+    "tests/test_wifisync_scripts.py::WifiSyncApEmbeddedBehaviourTest::test_width_80_without_a_bw_cap_answer_changes_nothing"
 )
 
 SPEC65_SCRIPT_SUITES=(
