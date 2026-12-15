@@ -21,6 +21,9 @@ Modes:
     starts the worker detached with one ``exec``, polls the worker's done file and reads every
     result back. ``--inert`` keeps ``/setting/disable_sd_boot``. ``full-install`` and
     ``full-uninstall`` stay closed under every flag combination.
+  - ``clear-lock --lock-nonce NONCE`` with ``--transport debugger``: every mode that writes holds one
+    lock on the camera, in RAM. A worker gives it up after its receipt; one that died leaves it.
+    This supervised step takes it from the named run, and refuses while that run's worker is alive.
 
 The debugger transport stays in Python: it is glue around the Python ``tools.camera_debugger``
 client and this installer (``tools/AGENTS.md``).
@@ -66,7 +69,7 @@ SHIM_CAVE_START = 0x05662000
 SHIM_CAVE_END = 0x05663000
 
 # Debugger transport (spec #65): the only camera modes that may use it.
-DEBUGGER_MODES = ("install", "uninstall", "backup-etc")
+DEBUGGER_MODES = ("install", "uninstall", "backup-etc", "clear-lock")
 DEBUGGER_PRELOAD_ENTRY = "/setting/usb_debug_launcher.so"
 PRELOAD_PATH = "/etc/ld.so.preload"
 STOCK_BAK_PATH = "/etc/ld.so.preload.stock_bak"
@@ -94,7 +97,14 @@ BACKUP_RECEIPT_NAME = "backup-receipt.json"
 SMALL_READ_LIMIT = 64 * 1024
 DONE_POLL_INTERVAL_S = 2.0
 DONE_POLL_TIMEOUT_S = 180.0
+# The one lock of every mode that writes: a directory made by an atomic mkdir in the stage exec. It is on
+# /tmp_bt, the camera's tmpfs, because /tmp is the vfat partition of /etc (evidence 0086) and would keep a
+# lock across a reboot. It holds `nonce` (the holder's) and, once that worker runs, `worker.<nonce>`.
+LOCK_PATH = "/tmp_bt/a6400_sdboot.lock"
+LOCK_NONCE_PATH = f"{LOCK_PATH}/nonce"
 # Line tags the stage exec, the launch exec and the worker print.
+LOCKED_TAG = "__A6400_SDBOOT_LOCKED__"
+UNLOCK_TAG = "__A6400_SDBOOT_UNLOCKED__"
 STAGE_TAG = "__A6400_SDBOOT_STAGE__"
 LAUNCH_TAG = "__A6400_SDBOOT_LAUNCHED__"
 DONE_TAG = "__A6400_SDBOOT_DONE__"
@@ -252,6 +262,7 @@ def stage_paths(nonce: str) -> dict[str, str]:
         "preload_expected": f"{stage}/sdboot_{nonce}_preload_expected",
         "worker": f"{stage}/sdboot_{nonce}_worker.sh",
         "done": f"/tmp/jiritsu/sdboot_{nonce}.done",
+        "claim": f"{LOCK_PATH}/worker.{nonce}",
     }
 
 
@@ -274,6 +285,12 @@ def build_worker_script(
     The worker never works out preload bytes. The PC stages the original it read and the exact bytes
     to publish; the worker compares whole files with ``cmp``, where a failed read counts as a
     difference, and stops before the rename on any of them with the live file untouched.
+
+    The worker changes nothing unless the installer lock holds its nonce. It first hard-links its PID
+    and start time into the lock as ``worker.<nonce>``, which can succeed only once, so a supervised
+    ``clear-lock`` can tell a worker that never started, runs or ended. It gives the lock up itself,
+    as its last act, once its receipt is written; a worker that dies leaves the lock behind.
+    Temporary files carry the nonce; uninstall removes the ones of every earlier run.
     """
     if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("Worker nonce must be 32 lowercase hex characters")
@@ -300,17 +317,61 @@ echo "__A6400_WORKER_LOG__:{nonce}"
 SETTING_ROOT="${{MLV2_TEST_SETTING_ROOT:-/setting}}"
 ETC_ROOT="${{MLV2_TEST_ETC_ROOT:-/etc}}"
 DONE_FILE="${{MLV2_TEST_DONE_FILE:-{done_path}}}"
+LOCK="${{MLV2_TEST_LOCK:-{LOCK_PATH}}}"
 MARKER="$SETTING_ROOT/disable_sd_boot"
 preload="$ETC_ROOT/ld.so.preload"
+new="sdboot_{nonce}.new"
+claimed=""
+
+holds_lock() {{
+    holder=""
+    read -r holder 2>/dev/null <"$LOCK/nonce"
+    [ "$holder" = "{nonce}" ]
+}}
+
+# The receipt, then the lock. Without a written receipt the lock stays for clear-lock.
+finish() {{
+    echo "$1" >"$DONE_FILE.tmp" || return 1
+    run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE" || return 1
+    [ -n "$claimed" ] && holds_lock || return 0
+    run_bb mv "$LOCK" "$LOCK.{nonce}" || return 1
+    run_bb rm -f "$LOCK.{nonce}"/nonce "$LOCK.{nonce}"/claim.* "$LOCK.{nonce}"/worker.*
+    run_bb rmdir "$LOCK.{nonce}"
+}}
 
 fail() {{
     echo "__A6400_SDBOOT_ERROR__:$1"
-    echo "__A6400_SDBOOT_FAIL__:{nonce}:$1" >"$DONE_FILE.tmp"
-    run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE"
+    # A second copy of this worker never replaces the receipt of the first.
+    if [ -z "$claimed" ] && [ -e "$DONE_FILE" ]; then exit 1; fi
+    finish "{FAIL_TAG}:{nonce}:$1"
     exit 1
 }}
 
+claim_lock() {{
+    proc_stat=""
+    read -r proc_stat </proc/$$/stat || fail "proc_stat_unreadable"
+    set -- $proc_stat
+    [ $# -ge 22 ] || fail "proc_stat_short"
+    holds_lock || fail "lock_not_held"
+    claim="$LOCK/claim.{nonce}.$$"
+    echo "$$ ${{22}}" >"$claim" || fail "lock_claim_write_failed"
+    if ! run_bb ln "$claim" "$LOCK/worker.{nonce}"; then
+        # Another copy of this worker, or clear-lock, was first: the receipt is not this one's to write.
+        run_bb rm -f "$claim"
+        echo "__A6400_SDBOOT_ERROR__:lock_already_claimed"
+        exit 1
+    fi
+    # Read again: the lock may have changed hands between the first look and the claim.
+    if ! holds_lock; then
+        run_bb rm -f "$claim" "$LOCK/worker.{nonce}"
+        fail "lock_not_held"
+    fi
+    claimed=1
+}}
+claim_lock
+
 if [ -z "${{MLV2_TEST_SKIP_MOUNT_CHECK:-}}" ]; then
+    run_bb grep -q ' /tmp_bt tmpfs rw[, ]' /proc/mounts || fail "lock_not_in_ram"
     run_bb grep -q ' /setting vfat rw[, ]' /proc/mounts || fail "setting_not_mounted_rw"
     run_bb grep -q ' /etc vfat rw[, ]' /proc/mounts || fail "etc_not_mounted_rw"
 fi
@@ -319,8 +380,8 @@ fi
 
 # The hook stays inert while this marker exists (sd_boot_hook.c: access F_OK).
 publish_marker() {{
-    echo 1 > "$MARKER.tmp" || fail "marker_write_failed"
-    run_bb mv -f "$MARKER.tmp" "$MARKER" || fail "marker_mv_failed"
+    echo 1 > "$MARKER.$new" || fail "marker_write_failed"
+    run_bb mv -f "$MARKER.$new" "$MARKER" || fail "marker_mv_failed"
     [ -f "$MARKER" ] || fail "marker_verify_failed"
     run_bb sync || fail "marker_sync_failed"
 }}
@@ -328,7 +389,7 @@ publish_marker() {{
 # The original the PC read and the exact bytes to publish, both staged by the PC.
 preload_original="$STAGE_DIR/sdboot_{nonce}_preload_original"
 preload_expected="$STAGE_DIR/sdboot_{nonce}_preload_expected"
-preload_new="$preload.new"
+preload_new="$preload.$new"
 same_bytes() {{ run_bb cmp -s "$1" "$2"; }}
 
 # Before any change: the new bytes keep the debugger's line and the live file is the one the PC read.
@@ -343,6 +404,7 @@ publish_preload() {{
         run_bb cp -f "$preload_expected" "$preload_new" || fail "preload_candidate_write_failed"
         same_bytes "$preload_expected" "$preload_new" || fail "preload_candidate_mismatch"
         run_bb sync || fail "preload_candidate_sync_failed"
+        holds_lock || fail "lock_lost_before_rename"
         same_bytes "$preload_original" "$preload" || fail "preload_changed_before_rename"
         run_bb mv -f "$preload_new" "$preload" || fail "mv_preload_failed"
     fi
@@ -386,10 +448,10 @@ verify_digest '{r_sha}' "$stage_read" || fail "stage_read_sha"
 
 install_one() {{
     src=$1; dst=$2; expected=$3
-    run_bb cp -f "$src" "$dst.new" || fail "cp_failed_$dst"
-    run_bb chmod 755 "$dst.new" || fail "chmod_failed_$dst"
-    verify_digest "$expected" "$dst.new" || fail "verify_new_$dst"
-    run_bb mv -f "$dst.new" "$dst" || fail "mv_failed_$dst"
+    run_bb cp -f "$src" "$dst.$new" || fail "cp_failed_$dst"
+    run_bb chmod 755 "$dst.$new" || fail "chmod_failed_$dst"
+    verify_digest "$expected" "$dst.$new" || fail "verify_new_$dst"
+    run_bb mv -f "$dst.$new" "$dst" || fail "mv_failed_$dst"
     verify_digest "$expected" "$dst" || fail "verify_final_$dst"
 }}
 
@@ -402,21 +464,24 @@ run_bb sync || fail "companions_sync_failed"
 
 stock_bak="$ETC_ROOT/ld.so.preload.stock_bak"
 if [ ! -e "$stock_bak" ]; then
-    run_bb cp -f "$preload_original" "$stock_bak.tmp" || fail "backup_preload_failed"
-    same_bytes "$preload_original" "$stock_bak.tmp" || fail "backup_preload_mismatch"
-    run_bb mv -f "$stock_bak.tmp" "$stock_bak" || fail "backup_preload_mv_failed"
+    run_bb cp -f "$preload_original" "$stock_bak.$new" || fail "backup_preload_failed"
+    same_bytes "$preload_original" "$stock_bak.$new" || fail "backup_preload_mismatch"
+    run_bb mv -f "$stock_bak.$new" "$stock_bak" || fail "backup_preload_mv_failed"
 fi
 publish_preload
 {marker_tail}
-echo "{DONE_TAG}:{nonce}:{done_word}" > "$DONE_FILE.tmp"
-run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE"
+finish "{DONE_TAG}:{nonce}:{done_word}"
 """
     else:
         body = f"""
 check_preload_inputs
 publish_marker
 publish_preload
+# The companions, then every earlier run's temporary files: the nonce names, and in /setting the older shared ones.
 for f in "$SETTING_ROOT/{HOOK_NAME}" "$SETTING_ROOT/{SCRIPT_NAME}" "$SETTING_ROOT/{READER_NAME}" \\
+    "$SETTING_ROOT/{HOOK_NAME}".sdboot_*.new "$SETTING_ROOT/{SCRIPT_NAME}".sdboot_*.new \\
+    "$SETTING_ROOT/{READER_NAME}".sdboot_*.new "$MARKER".sdboot_*.new \\
+    "$preload".sdboot_*.new "$preload.stock_bak".sdboot_*.new \\
     "$SETTING_ROOT/{HOOK_NAME}.new" "$SETTING_ROOT/{SCRIPT_NAME}.new" "$SETTING_ROOT/{READER_NAME}.new" \\
     "$MARKER.tmp"; do
     run_bb rm -f "$f" || fail "rm_failed_$f"
@@ -426,8 +491,7 @@ run_bb sync || fail "companions_sync_failed"
 run_bb rm -f "$MARKER" || fail "marker_rm_failed"
 [ ! -e "$MARKER" ] || fail "marker_still_present"
 run_bb sync || fail "marker_sync_failed"
-echo "{DONE_TAG}:{nonce}:UNINSTALLED" > "$DONE_FILE.tmp"
-run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE"
+finish "{DONE_TAG}:{nonce}:UNINSTALLED"
 """
     encoded = (common_head + body).encode("ascii")
     if len(encoded) > MAX_CONTROL_UPLOAD:
@@ -436,9 +500,42 @@ run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE"
 
 
 def stage_command(nonce: str) -> str:
-    """The one exec that creates and checks this run's new stage dir (``push`` makes no parents)."""
+    """The one exec that takes the lock, then makes this run's new stage dir (``push`` makes no parents).
+
+    Only one run can make the lock directory; every other one gets ``LOCKED_TAG`` and stages nothing.
+    """
     stage = stage_paths(nonce)["dir"]
-    return f"mkdir -p /tmp/jiritsu && mkdir {stage} && [ -d {stage} ] && echo {STAGE_TAG}:{nonce}:OK"
+    return (
+        f"if mkdir {LOCK_PATH} ; then echo {nonce} > {LOCK_NONCE_PATH} && mkdir -p /tmp/jiritsu "
+        f"&& mkdir {stage} && [ -d {stage} ] && echo {STAGE_TAG}:{nonce}:OK ; else echo {LOCKED_TAG} ; fi"
+    )
+
+
+def unlock_command(nonce: str, *, claimed: bool) -> str:
+    """The one exec that takes the lock away from ``nonce``, whose worker never started or has ended.
+
+    Without ``claimed`` it first claims the worker's place in the lock. That link can be made once, so
+    a worker that starts later stops before any change, and one that started first keeps its lock.
+    """
+    claim = stage_paths(nonce)["claim"]
+    gone = f"{LOCK_PATH}.{nonce}"
+    link = "" if claimed else f"/bin/busybox ln {LOCK_NONCE_PATH} {claim} && "
+    return (
+        f"{link}[ -e {claim} ] && /bin/busybox mv {LOCK_PATH} {gone} && echo {UNLOCK_TAG}:{nonce}:OK "
+        f"&& /bin/busybox rm -f {gone}/nonce {gone}/claim.* {gone}/worker.* "
+        f"&& /bin/busybox rmdir {gone}"
+    )
+
+
+def unlock_empty_command(nonce: str) -> str:
+    """The one exec that removes a lock without a nonce: its stage exec broke off, so no worker can use it.
+
+    ``rmdir`` takes only an empty directory. ``nonce`` is this run's, for the answer alone.
+    """
+    return (
+        f"if [ ! -e {LOCK_PATH} ] ; then echo {UNLOCK_TAG}:{nonce}:ABSENT ; "
+        f"elif /bin/busybox rmdir {LOCK_PATH} ; then echo {UNLOCK_TAG}:{nonce}:EMPTY ; fi"
+    )
 
 
 def launch_command(worker: str, nonce: str) -> str:
@@ -664,6 +761,8 @@ class CameraSession:
         self.clock = clock
         # Set just before the first exec, which begins the stage: from there an interrupt leaves the state unknown.
         self.stage_begun = False
+        # Set just before the launching exec: from there only the worker, or clear-lock, gives up the lock.
+        self.launch_begun = False
         self._reads = 0
 
     def read(self, remote: str, label: str, limit: int = SMALL_READ_LIMIT) -> bytes:
@@ -861,10 +960,66 @@ def stage_preload(
     return uploads
 
 
+def lock_holder(session: CameraSession) -> str | None:
+    """The nonce in the camera's installer lock; None when there is no lock, or one without a nonce."""
+    data = session.read_or_none(LOCK_NONCE_PATH, "lock-nonce", 256)
+    return None if data is None else data.decode("ascii", "replace").strip()
+
+
+def terminal_receipt(session: CameraSession, nonce: str) -> str | None:
+    """The last line the worker of ``nonce`` wrote, if it is a whole success or failure receipt."""
+    data = session.read_or_none(stage_paths(nonce)["done"], "earlier-done", 4096)
+    if data is None:
+        return None
+    line = re.fullmatch(
+        rf"((?:{DONE_TAG}|{FAIL_TAG}):{nonce}:[^\n]+)\n",
+        data.decode("ascii", "replace"),
+    )
+    return None if line is None else line.group(1)
+
+
+def lock_refusal(session: CameraSession) -> str:
+    """Why the stage exec could not take the lock, naming its holder and the supervised way on."""
+    try:
+        holder = lock_holder(session)
+        if holder is None:
+            return (
+                f"could not take the installer lock {LOCK_PATH}, and it names no holder: another run may be "
+                "starting, or /tmp_bt may not be mounted"
+            )
+        if re.fullmatch(r"[0-9a-f]{32}", holder) is None:
+            return f"the installer lock {LOCK_PATH} holds {holder!r}, not a run's nonce"
+        receipt = terminal_receipt(session, holder)
+    except TransportError as exc:
+        return f"the installer lock {LOCK_PATH} is taken and its holder could not be read ({exc})"
+    return (
+        f"run {holder} holds the installer lock {LOCK_PATH}; "
+        f"{'its receipt reads ' + receipt if receipt else 'it has written no receipt, so its worker may still be writing'}. "
+        f"Wait for it, then use --mode clear-lock --lock-nonce {holder}, which refuses while that worker runs"
+    )
+
+
+def release_own_lock(session: CameraSession, nonce: str) -> str:
+    """Give up this run's lock when its worker was never launched; says what became of the lock."""
+    try:
+        if lock_holder(session) != nonce:
+            return "this run holds no installer lock"
+        answer = session.exec(unlock_command(nonce, claimed=False))
+        if answer.output.strip() == f"{UNLOCK_TAG}:{nonce}:OK":
+            return "this run's installer lock was given up"
+        problem = f"status {answer.status}, output {answer.output.strip()!r}"
+    except TransportError as exc:
+        problem = str(exc)
+    return (
+        f"this run's installer lock may still be held ({problem}): "
+        f"use --mode clear-lock --lock-nonce {nonce} before the next run"
+    )
+
+
 def _stage_and_launch(
     session: CameraSession, nonce: str, uploads: list[tuple[Path, str]]
 ) -> None:
-    """Make the stage dir with one exec, push ``uploads`` into it, launch the worker with one exec."""
+    """Take the lock and make the stage dir with one exec, push ``uploads``, launch the worker with one exec."""
     paths = stage_paths(nonce)
     session.stage_begun = True
     try:
@@ -873,6 +1028,8 @@ def _stage_and_launch(
         raise RunFailed(
             f"stage exec failed ({exc}); nothing under /setting or /etc was changed"
         ) from exc
+    if staged.output.strip().endswith(LOCKED_TAG):
+        raise Refused(lock_refusal(session))
     if staged.status != 0 or staged.output.strip() != f"{STAGE_TAG}:{nonce}:OK":
         raise RunFailed(
             f"stage dir {paths['dir']} was not created and verified (status {staged.status}, "
@@ -886,6 +1043,7 @@ def _stage_and_launch(
                 f"push to {remote} failed ({exc}); the worker was not started and nothing "
                 "under /setting or /etc was changed"
             ) from exc
+    session.launch_begun = True
     try:
         launched = session.exec(launch_command(paths["worker"], nonce))
     except TransportError as exc:
@@ -1113,6 +1271,88 @@ def run_uninstall(
     }
 
 
+def worker_end_evidence(session: CameraSession, nonce: str) -> tuple[str, bool]:
+    """What shows that the worker of ``nonce`` cannot write any more, and whether its place is claimed.
+
+    Refused while that worker runs, and whenever its claim or its process entry cannot be judged. The
+    PID alone is not enough: the start time tells the worker from a later process with the same PID.
+    """
+    claim = session.read_or_none(stage_paths(nonce)["claim"], "lock-claim", 256)
+    if claim is None:
+        return "worker_never_started", False
+    text = claim.decode("ascii", "replace")
+    if text.strip() == nonce:
+        return "worker_never_started", True  # claimed by an interrupted clear-lock
+    started = re.fullmatch(r"(\d+) (\d+)\n", text)
+    if started is None:
+        raise Refused(
+            f"the lock's worker claim reads {text!r}, not a PID and start time"
+        )
+    pid, start_time = started.groups()
+    stat = session.read_or_none(f"/proc/{pid}/stat", "lock-worker-stat", 4096)
+    if stat is None:
+        return f"worker_ended (no process {pid})", True
+    # proc(5): the state is field 3, the first after the command name, and the start time is field 22.
+    fields = stat.decode("ascii", "replace").rpartition(")")[2].split()
+    if len(fields) < 20:
+        raise Refused(f"/proc/{pid}/stat is not readable as a process entry")
+    if fields[19] != start_time:
+        return f"worker_ended (PID {pid} is now another process)", True
+    if fields[0] in ("Z", "X"):
+        return f"worker_ended (process {pid} is in state {fields[0]})", True
+    raise Refused(
+        f"the worker of run {nonce} still runs as PID {pid} (state {fields[0]}); wait and run clear-lock again"
+    )
+
+
+def run_clear_lock(
+    session: CameraSession, *, nonce: str, lock_nonce: str
+) -> dict[str, object]:
+    """Take the installer lock from run ``lock_nonce`` once its worker is shown never to write again."""
+    try:
+        camera = camera_identity(session)
+        if camera["firmware"] != FW200_SYSTEM_VERSION:
+            raise Refused(
+                f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}"
+            )
+        holder = lock_holder(session)
+        if holder not in (None, lock_nonce):
+            raise Refused(f"the installer lock is held by {holder!r}, not {lock_nonce}")
+        if holder is None:
+            command = unlock_empty_command(nonce)
+            answers = {
+                f"{UNLOCK_TAG}:{nonce}:ABSENT": "no_lock",
+                f"{UNLOCK_TAG}:{nonce}:EMPTY": "lock_without_holder_removed",
+            }
+        else:
+            evidence, claimed = worker_end_evidence(session, lock_nonce)
+            command = unlock_command(lock_nonce, claimed=claimed)
+            answers = {f"{UNLOCK_TAG}:{lock_nonce}:OK": evidence}
+        receipt = terminal_receipt(session, lock_nonce)
+    except (TransportError, RemoteFileMissing) as exc:
+        raise Refused(f"could not read the lock and its worker: {exc}") from exc
+    session.stage_begun = True
+    try:
+        answer = session.exec(command)
+    except TransportError as exc:
+        raise RunFailed(
+            f"the unlocking exec failed ({exc}); run clear-lock again. It writes only to RAM"
+        ) from exc
+    found = answers.get(answer.output.strip())
+    if found is None:
+        raise RunFailed(
+            f"the lock was not cleared (status {answer.status}, output {answer.output.strip()!r}); "
+            "run clear-lock again. It writes only to RAM"
+        )
+    return {
+        "status": "no_lock" if found == "no_lock" else "lock_cleared",
+        "lock_nonce": lock_nonce,
+        "evidence": found,
+        "receipt_of_that_run": receipt,
+        "camera": camera,
+    }
+
+
 def _new_artifacts_dir(path: Path) -> Path:
     out = path.resolve()
     if not out.is_relative_to(PROJECT_ROOT / "artifacts"):
@@ -1162,6 +1402,19 @@ class InterruptSignals:
             signal.signal(sig, previous)
 
 
+def _allow_interrupt(
+    signals: InterruptSignals, call: Callable[[], str], interrupted: str
+) -> str:
+    """``call()`` during a failure report; one more interrupt ends it early and gives ``interrupted``."""
+    try:
+        signals.held = False
+        answer = call()
+        signals.held = True
+    except KeyboardInterrupt:
+        return interrupted
+    return answer
+
+
 def run_debugger_mode(
     args: argparse.Namespace,
     *,
@@ -1169,7 +1422,7 @@ def run_debugger_mode(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    """``install``, ``uninstall`` or ``backup-etc`` over the debugger, owner flags already checked."""
+    """One of ``DEBUGGER_MODES`` over the debugger, owner flags already checked."""
     mode = args.mode
 
     def refuse(message: str) -> int:
@@ -1186,6 +1439,13 @@ def run_debugger_mode(
         return refuse("--debugger-cmd is empty")
     if args.inert and mode != "install":
         return refuse("--inert applies only to --mode install")
+    lock_nonce: str = args.lock_nonce or ""
+    if lock_nonce and mode != "clear-lock":
+        return refuse("--lock-nonce applies only to --mode clear-lock")
+    if mode == "clear-lock" and re.fullmatch(r"[0-9a-f]{32}", lock_nonce) is None:
+        return refuse(
+            "--mode clear-lock needs --lock-nonce, the 32-character nonce of the run whose lock it clears"
+        )
 
     nonce = uuid.uuid4().hex
     paths = stage_paths(nonce)
@@ -1219,7 +1479,18 @@ def run_debugger_mode(
                 / (f"{mode}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{nonce[:8]}")
             )
             out_dir = _new_artifacts_dir(args.output_dir or default_dir)
-            if mode == "install":
+            if mode == "clear-lock":
+                plan = [
+                    f"PLAN clear-lock over the USB debugger: take {LOCK_PATH} (RAM only) from run {lock_nonce}",
+                    f"  read first: {LOCK_NONCE_PATH} must name that run, its worker's claim and /proc entry, "
+                    f"and its receipt {stage_paths(lock_nonce)['done']}",
+                    "  stop while that worker runs; clear only if it never started or has ended",
+                    f"  one exec: {unlock_command(lock_nonce, claimed=True)}",
+                    f"    or, if it never started: {unlock_command(lock_nonce, claimed=False)}",
+                    f"    or, if no lock names a holder: {unlock_empty_command(nonce)}",
+                    f"  no file under /setting or /etc is touched; local files: {out_dir}",
+                ]
+            elif mode == "install":
                 try:
                     build_info = validate_sd_build(
                         args.build, allow_arrivederci=args.allow_arrivederci
@@ -1277,29 +1548,33 @@ def run_debugger_mode(
                 ]
                 for remote in COMPANION_DESTS.values():
                     plan.append(f"  remove {remote}")
-            staged.append(
-                (out_dir / f"sdboot_{nonce}_worker.sh", paths["worker"], worker)
-            )
-            plan += [
-                _file_line("worker", *staged[-1]),
-                (
-                    f"  push preload: the original {PRELOAD_PATH} just read and the exact new bytes -> "
-                    f"{paths['preload_original']} and {paths['preload_expected']}"
-                ),
-                f"  marker: {DISABLE_MARKER} is {state}",
-                (
-                    f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "
-                    f"every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"
-                ),
-                f"  exec (launch): {launch_command(paths['worker'], nonce)}",
-                (
-                    f"  wait: read {paths['done']} every {DONE_POLL_INTERVAL_S:.0f} s for up to "
-                    f"{DONE_POLL_TIMEOUT_S:.0f} s for {done_receipt(nonce, done_word).decode('ascii').strip()}"
-                ),
-                "  read back: "
-                + ", ".join([*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]),
-                f"  local files: {out_dir}",
-            ]
+            if mode != "clear-lock":
+                staged.append(
+                    (out_dir / f"sdboot_{nonce}_worker.sh", paths["worker"], worker)
+                )
+                plan += [
+                    _file_line("worker", *staged[-1]),
+                    (
+                        f"  push preload: the original {PRELOAD_PATH} just read and the exact new bytes -> "
+                        f"{paths['preload_original']} and {paths['preload_expected']}"
+                    ),
+                    f"  lock: the stage exec takes {LOCK_PATH}; the worker gives it up after its receipt",
+                    f"  marker: {DISABLE_MARKER} is {state}",
+                    (
+                        f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "
+                        f"every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"
+                    ),
+                    f"  exec (launch): {launch_command(paths['worker'], nonce)}",
+                    (
+                        f"  wait: read {paths['done']} every {DONE_POLL_INTERVAL_S:.0f} s for up to "
+                        f"{DONE_POLL_TIMEOUT_S:.0f} s for {done_receipt(nonce, done_word).decode('ascii').strip()}"
+                    ),
+                    "  read back: "
+                    + ", ".join(
+                        [*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]
+                    ),
+                    f"  local files: {out_dir}",
+                ]
     except Refused as exc:
         return refuse(str(exc))
 
@@ -1332,6 +1607,8 @@ def run_debugger_mode(
                 session = CameraSession(transport, out_dir, sleep=sleep, clock=clock)
                 if mode == "backup-etc":
                     result = run_backup_etc(session, out_dir)
+                elif mode == "clear-lock":
+                    result = run_clear_lock(session, nonce=nonce, lock_nonce=lock_nonce)
                 elif mode == "install":
                     result = run_install(
                         session,
@@ -1347,6 +1624,10 @@ def run_debugger_mode(
             except KeyboardInterrupt as exc:
                 if session is None or not session.stage_begun:
                     raise Refused(f"interrupted ({exc}) before the stage exec") from exc
+                if mode == "clear-lock":
+                    raise RunFailed(
+                        f"interrupted ({exc}) at the unlocking exec, which writes only to RAM; run clear-lock again"
+                    ) from exc
                 raise StateUnknown(
                     f"interrupted ({exc}) after the stage began; the worker may be running"
                 ) from exc
@@ -1369,7 +1650,21 @@ def run_debugger_mode(
                     file=sys.stderr,
                 )
             state_lines: list[str] = []
-            if mode != "backup-etc" and session is not None:
+            if mode not in ("backup-etc", "clear-lock") and session is not None:
+                if session.launch_begun:
+                    lock_note = (
+                        "the worker gives up the installer lock itself after its receipt. Before any other run that "
+                        f"writes, use --mode clear-lock --lock-nonce {nonce}; it refuses while the worker runs"
+                    )
+                else:
+                    lock_note = _allow_interrupt(
+                        signals,
+                        lambda: release_own_lock(session, nonce),
+                        "giving up this run's installer lock was interrupted: use --mode clear-lock "
+                        f"--lock-nonce {nonce} before the next run",
+                    )
+                print(f"{mode}: {lock_note}", file=sys.stderr)
+                record["lock"] = lock_note
                 state_lines = read_back_state(session, signals)
                 print(f"{mode}: camera state read back now:", file=sys.stderr)
                 print("\n".join(state_lines), file=sys.stderr)
@@ -1410,6 +1705,7 @@ def main(
             "full-install",
             "full-uninstall",
             "backup-etc",
+            "clear-lock",
         ),
     )
     parser.add_argument("--build", type=Path, default=DEFAULT_SD_BUILD)
@@ -1433,7 +1729,7 @@ def main(
     parser.add_argument(
         "--transport",
         choices=("debugger",),
-        help="Use the USB debugger already on the camera (install, uninstall and backup-etc only).",
+        help=f"Use the USB debugger already on the camera ({', '.join(DEBUGGER_MODES)} only).",
     )
     parser.add_argument(
         "--debugger-cmd",
@@ -1451,6 +1747,10 @@ def main(
         "--backup-receipt",
         type=Path,
         help="install: backup-receipt.json of a successful backup-etc of this camera.",
+    )
+    parser.add_argument(
+        "--lock-nonce",
+        help="clear-lock: the nonce of the run that holds the installer lock, as its output names it.",
     )
     args = parser.parse_args(argv)
 
@@ -1518,7 +1818,7 @@ def main(
     print(
         f"{args.mode}: ILCE-6400 FW 2.00 (054C:0CA8 -> 054C:0336) physical Jiritsu deployment is not yet "
         "qualified in this standalone module; use --mode dry-run / prep-card or QEMU overlay testing. "
-        "Only install, uninstall and backup-etc with --transport debugger are open.",
+        f"Only {', '.join(DEBUGGER_MODES)} with --transport debugger are open.",
         file=sys.stderr,
     )
     return 2

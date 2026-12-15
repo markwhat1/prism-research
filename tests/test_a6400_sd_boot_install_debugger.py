@@ -49,12 +49,21 @@ INFO_TEXT = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\ntransport=usb_extcmd\n"
     "transports=usb_extcmd,a6400_dbg\nfeature=0x23\nexec_timeout_ms=5000\nmax_data=4064\n"
 )
-HAVE_SH = os.name != "nt" and all(
-    shutil.which(tool) for tool in ("sh", "sha1sum", "sha256sum", "cut", "cmp")
+HAVE_SH = (
+    os.name != "nt"
+    and os.path.isdir("/proc/self")
+    and all(shutil.which(tool) for tool in ("sh", "sha1sum", "sha256sum", "cut", "cmp"))
 )
+# The host's own tools: a shell's PATH may start with wrappers (an rm guard).
+SYSTEM_BIN_PATH = "/usr/bin:/bin"
+# On /tmp_bt, the camera's tmpfs: a reboot clears it.
+LOCK = "/tmp_bt/a6400_sdboot.lock"
 STAGE_RE = re.compile(
-    r"mkdir -p /tmp/jiritsu && mkdir (?P<dir>/tmp/jiritsu/sdboot_(?P<nonce>[0-9a-f]{32})_stage)"
+    r"if mkdir /tmp_bt/a6400_sdboot\.lock ; then echo (?P<nonce>[0-9a-f]{32})"
+    r" > /tmp_bt/a6400_sdboot\.lock/nonce && mkdir -p /tmp/jiritsu"
+    r" && mkdir (?P<dir>/tmp/jiritsu/sdboot_(?P=nonce)_stage)"
     r" && \[ -d (?P=dir) \] && echo __A6400_SDBOOT_STAGE__:(?P=nonce):OK"
+    r" ; else echo __A6400_SDBOOT_LOCKED__ ; fi"
 )
 LAUNCH_RE = re.compile(
     r"sh (?P<worker>/tmp/jiritsu/sdboot_(?P<nonce>[0-9a-f]{32})_stage/sdboot_(?P=nonce)_worker\.sh)"
@@ -104,8 +113,8 @@ def companions_of(build: Path) -> dict[str, dict[str, object]]:
 
 
 def make_camera_tree(root: Path, preload: bytes | None = LAUNCHER_LINE + b"\n") -> None:
-    """A fake camera filesystem: /setting with the debugger, /etc, /tmp and /version.txt."""
-    for sub in ("setting", "etc", "tmp"):
+    """A fake camera filesystem: /setting with the debugger, /etc, /tmp, /tmp_bt and /version.txt."""
+    for sub in ("setting", "etc", "tmp", "tmp_bt"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     (root / "setting" / "Backup.bin").write_bytes(b"BACKUP")
     (root / "setting" / "a6400_usb_debugd.elf").write_bytes(b"\x7fELFDEBUGD")
@@ -118,9 +127,12 @@ def make_camera_tree(root: Path, preload: bytes | None = LAUNCHER_LINE + b"\n") 
         (root / "etc" / "ld.so.preload").write_bytes(preload)
 
 
-def worker_env(setting: Path, etc: Path, stage: Path, done: Path) -> dict[str, str]:
+def worker_env(
+    setting: Path, etc: Path, stage: Path, done: Path, lock: Path
+) -> dict[str, str]:
     return dict(
         os.environ,
+        MLV2_TEST_LOCK=str(lock),
         MLV2_TEST_SETTING_ROOT=str(setting),
         MLV2_TEST_ETC_ROOT=str(etc),
         MLV2_TEST_STAGE_DIR=str(stage),
@@ -134,8 +146,8 @@ def worker_env(setting: Path, etc: Path, stage: Path, done: Path) -> dict[str, s
 class FakeCamera:
     """Stands in for the debugger command prefix: a camera tree under ``root``, every call recorded.
 
-    ``exec`` knows only the installer's stage and launch commands; the launch runs the pushed
-    worker with ``sh`` on the tree through the ``MLV2_TEST_*`` overrides.
+    ``exec`` knows only the installer's stage, launch and unlock commands. Stage and unlock run with
+    ``sh`` on the tree; the launch runs the pushed worker there through the ``MLV2_TEST_*`` overrides.
     """
 
     def __init__(self, root: Path, *, pid: int = 1234) -> None:
@@ -156,19 +168,8 @@ class FakeCamera:
     def exec(self, command: str) -> inst6400.ExecResult:
         self.calls.append(("exec", command))
         assert len(command.encode()) < inst6400.EXEC_PAYLOAD_LIMIT
-        staged = STAGE_RE.fullmatch(command)
-        if staged:
-            target = self.cam(staged["dir"])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                target.mkdir()
-            except FileExistsError:
-                return inst6400.ExecResult(
-                    1, f"mkdir: can't create directory '{staged['dir']}': File exists\n"
-                )
-            return inst6400.ExecResult(
-                0, f"__A6400_SDBOOT_STAGE__:{staged['nonce']}:OK\n"
-            )
+        if STAGE_RE.fullmatch(command) or self.is_unlock(command):
+            return self.shell(command)
         launched = LAUNCH_RE.fullmatch(command)
         if launched:
             self.on_launch(launched["worker"], launched["nonce"])
@@ -176,6 +177,41 @@ class FakeCamera:
                 0, f"__A6400_SDBOOT_LAUNCHED__:{launched['nonce']}\n"
             )
         raise AssertionError(f"unexpected exec: {command!r}")
+
+    @staticmethod
+    def is_unlock(command: str) -> bool:
+        return any(
+            command
+            in (
+                inst6400.unlock_command(nonce, claimed=True),
+                inst6400.unlock_command(nonce, claimed=False),
+                inst6400.unlock_empty_command(nonce),
+            )
+            for nonce in re.findall(r"[0-9a-f]{32}", command)
+        )
+
+    def shell(self, command: str) -> inst6400.ExecResult:
+        """Run ``command`` with the host's own tools, its camera paths moved into the tree."""
+        local = re.sub(
+            r"(?<![\w./-])/(?=(?:tmp_bt|tmp/jiritsu)(?:[/\s]|$))",
+            f"{self.root}/",
+            command.replace("/bin/busybox ", ""),
+        )
+        proc = subprocess.run(
+            ["sh", "-c", local],
+            env={"PATH": SYSTEM_BIN_PATH},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+            check=False,
+            text=True,
+        )
+        return inst6400.ExecResult(proc.returncode, proc.stdout)
+
+    def reboot(self) -> None:
+        """What a restart does to the RAM file system: it is empty again."""
+        shutil.rmtree(self.root / "tmp_bt")
+        (self.root / "tmp_bt").mkdir()
 
     def push(self, local: Path, remote: str) -> None:
         self.calls.append(("push", remote))
@@ -192,7 +228,8 @@ class FakeCamera:
         if remote == ETC_DEVICE:
             data = self.etc_reads.pop(0) if self.etc_reads else ETC_IMAGE
         else:
-            path = self.cam(remote)
+            # The workers are processes of this host, so their /proc entries are too.
+            path = Path(remote) if remote.startswith("/proc/") else self.cam(remote)
             if not path.is_file():
                 raise inst6400.RemoteFileMissing(remote)
             data = path.read_bytes()
@@ -201,17 +238,19 @@ class FakeCamera:
         local.write_bytes(data[:limit])
         return len(data) > limit
 
-    def run_worker(self, worker: str, nonce: str) -> None:
-        stage = self.cam(f"/tmp/jiritsu/sdboot_{nonce}_stage")
-        env = worker_env(
+    def worker_env(self, nonce: str) -> dict[str, str]:
+        return worker_env(
             self.cam("/setting"),
             self.cam("/etc"),
-            stage,
+            self.cam(f"/tmp/jiritsu/sdboot_{nonce}_stage"),
             self.cam(f"/tmp/jiritsu/sdboot_{nonce}.done"),
+            self.cam(LOCK),
         )
+
+    def run_worker(self, worker: str, nonce: str) -> None:
         subprocess.run(
             ["sh", str(self.cam(worker))],
-            env=env,
+            env=self.worker_env(nonce),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -290,7 +329,7 @@ class GateTests(DebuggerTestCase):
     def test_camera_modes_without_owner_flags_print_the_closed_message_and_send_nothing(
         self,
     ) -> None:
-        for mode in ("install", "uninstall", "backup-etc"):
+        for mode in inst6400.DEBUGGER_MODES:
             for owner in ([], OWNER[:1], OWNER[:2]):
                 with self.subTest(mode=mode, owner=owner):
                     argv = [
@@ -334,7 +373,7 @@ class GateTests(DebuggerTestCase):
     def test_owner_flags_without_the_debugger_transport_are_still_not_qualified(
         self,
     ) -> None:
-        for mode in ("install", "uninstall", "backup-etc"):
+        for mode in inst6400.DEBUGGER_MODES:
             rc, _, err = self.run_main(
                 ["--mode", mode, "--build", str(self.build), *OWNER, "--yes"]
             )
@@ -776,6 +815,7 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         self.assertGreaterEqual(self.clock.now, inst6400.DONE_POLL_TIMEOUT_S)
 
         self.camera.calls.clear()
+        self.camera.reboot()  # the first run's worker never ran, so its lock is still there
 
         def usb_drops(worker: str, nonce: str) -> None:
             self.camera.run_worker(worker, nonce)
@@ -819,6 +859,7 @@ class InstallOverDebuggerTests(DebuggerTestCase):
                     done.write_text(text(nonce), encoding="ascii")
 
                 self.camera.on_launch = stale
+                self.camera.reboot()  # clears the lock of the case before
                 rc, _, err = self.run_main(
                     self.install_argv(receipt, "--inert", "--yes")
                 )
@@ -945,6 +986,285 @@ class InstallOverDebuggerTests(DebuggerTestCase):
                 version.write_bytes(b"restored for the next case\n")
 
 
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class LockTests(DebuggerTestCase):
+    """One run at a time: the lock on the camera, and the supervised step that clears it."""
+
+    UNINSTALL = ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receipt = self.take_backup()
+        self.lock = self.camera.cam(LOCK)
+        self.launched: list[str] = []
+        self.procs: list[subprocess.Popen[bytes]] = []
+        self.go = self.tmp / "go"
+        self.addCleanup(self.stop_workers)
+
+    def stop_workers(self) -> None:
+        for proc in self.procs:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+    def install(self) -> tuple[int, str, str]:
+        return self.run_main(self.install_argv(self.receipt, "--inert", "--yes"))
+
+    def clear_lock(self, nonce: str) -> tuple[int, str, str]:
+        return self.run_main(
+            ["--mode", "clear-lock", *OWNER, *DEBUGGER, "--lock-nonce", nonce, "--yes"]
+        )
+
+    def assert_cleared(self, nonce: str, evidence: str) -> dict[str, Any]:
+        rc, out, err = self.clear_lock(nonce)
+        self.assertEqual(rc, 0, err)
+        result: dict[str, Any] = json.loads(out[out.index("{") :])
+        self.assertIn(evidence, result["evidence"])
+        self.assertFalse(self.lock.exists())
+        return result
+
+    def camera_files(self) -> dict[str, bytes]:
+        return {
+            str(path.relative_to(self.camera.root)): path.read_bytes()
+            for sub in ("setting", "etc")
+            for path in (self.camera.root / sub).iterdir()
+        }
+
+    def never_start(self, worker: str, nonce: str) -> None:
+        self.launched.append(nonce)
+
+    def start_and_hold(self, worker: str, nonce: str) -> None:
+        """Start the real worker in the background; its first sync, after the marker, waits for ``go``."""
+        bin_dir = self.tmp / "slow-bin"
+        bin_dir.mkdir(exist_ok=True)
+        waiting = self.tmp / "waiting"
+        sync = bin_dir / "sync"
+        sync.write_text(
+            f'#!/bin/sh\n: > "{waiting}"\nwhile [ ! -e "{self.go}" ]; do sleep 0.02; done\n',
+            encoding="ascii",
+        )
+        sync.chmod(0o755)
+        env = self.camera.worker_env(nonce)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        self.procs.append(
+            subprocess.Popen(
+                ["sh", str(self.camera.cam(worker))],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                process_group=0,
+            )
+        )
+        self.launched.append(nonce)
+        wait_until(waiting.exists)
+
+    def test_a_second_run_is_refused_while_the_first_one_still_writes(self) -> None:
+        self.camera.on_launch = self.start_and_hold
+        rc, _, first_err = self.install()
+        self.assertEqual(rc, inst6400.RC_UNKNOWN, first_err)
+        nonce = self.launched[0]
+        before = self.camera_files()
+        self.assertIn("setting/disable_sd_boot", before)  # it is in the middle
+
+        self.camera.on_launch = self.camera.run_worker
+        for argv in (
+            self.UNINSTALL,
+            self.install_argv(self.receipt, "--inert", "--yes"),
+        ):
+            self.camera.calls.clear()
+            rc, _, err = self.run_main(argv)
+            self.assertEqual(rc, inst6400.RC_REFUSED)
+            self.assertIn(nonce, err)
+            self.assertIn("no receipt", err)
+            self.assertIn("nothing was changed on the camera", err)
+            self.assertEqual(self.camera.ops("push"), [])
+            self.assertEqual(self.camera_files(), before)
+        self.assertIn(f"--lock-nonce {nonce}", first_err)
+        rc, _, err = self.clear_lock(nonce)
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn(f"still runs as PID {self.procs[0].pid}", err)
+        self.assertTrue(self.lock.exists())
+
+        self.go.touch()
+        self.assertEqual(self.procs[0].wait(timeout=30), 0)
+        self.assertFalse(self.lock.exists())  # given up by the worker itself
+        result = self.assert_cleared(nonce, "no_lock")
+        self.assertEqual(
+            result["receipt_of_that_run"],
+            f"__A6400_SDBOOT_DONE__:{nonce}:INSTALLED_INERT",
+        )
+        rc, _, err = self.run_main(self.UNINSTALL)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            self.camera_files()["etc/ld.so.preload"], LAUNCHER_LINE + b"\n"
+        )
+
+    def test_a_dead_workers_lock_stays_until_it_is_cleared_by_name(self) -> None:
+        self.camera.on_launch = self.start_and_hold
+        self.assertEqual(self.install()[0], inst6400.RC_UNKNOWN)
+        nonce = self.launched[0]
+        os.killpg(self.procs[0].pid, signal.SIGKILL)
+        self.procs[0].wait()
+        self.camera.on_launch = self.camera.run_worker
+        rc, _, err = self.run_main(self.UNINSTALL)
+        self.assertEqual(rc, inst6400.RC_REFUSED, err)
+        rc, _, err = self.clear_lock("a" * 32)
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn(nonce, err)
+        self.assertTrue(self.lock.exists())
+        result = self.assert_cleared(nonce, "worker_ended (no process")
+        self.assertIsNone(result["receipt_of_that_run"])
+        rc, _, err = self.run_main(self.UNINSTALL)
+        self.assertEqual(rc, 0, err)
+
+    def test_the_start_time_tells_the_worker_from_a_later_process_with_its_pid(
+        self,
+    ) -> None:
+        self.camera.on_launch = self.never_start
+        self.install()
+        nonce = self.launched[0]
+        stat = Path("/proc/self/stat").read_text(encoding="ascii")
+        started = stat.rpartition(")")[2].split()[19]
+        claim = self.lock / f"worker.{nonce}"
+        claim.write_text(f"{os.getpid()} {started}\n", encoding="ascii")
+        rc, _, err = self.clear_lock(nonce)
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("still runs", err)
+        claim.write_text("not a claim\n", encoding="ascii")
+        self.assertEqual(self.clear_lock(nonce)[0], inst6400.RC_REFUSED)
+        self.assertTrue(self.lock.exists())
+        claim.write_text(f"{os.getpid()} {int(started) - 1}\n", encoding="ascii")
+        self.assert_cleared(nonce, "is now another process")
+
+    def test_a_worker_that_starts_after_its_lock_was_cleared_changes_nothing(
+        self,
+    ) -> None:
+        before = self.camera_files()
+        self.camera.on_launch = self.never_start
+        self.install()
+        late = self.launched[0]
+        self.assert_cleared(late, "worker_never_started")
+        worker = inst6400.stage_paths(late)["worker"]
+        done = self.camera.cam(inst6400.stage_paths(late)["done"])
+        for case in ("no lock", "another run's lock"):
+            with self.subTest(case):
+                if case != "no lock":
+                    self.install()
+                done.unlink(missing_ok=True)
+                self.camera.run_worker(worker, late)
+                self.assertEqual(
+                    done.read_text(encoding="ascii"),
+                    f"__A6400_SDBOOT_FAIL__:{late}:lock_not_held\n",
+                )
+                self.assertEqual(self.camera_files(), before)
+        # The other run's lock is as it was: only its nonce is in it.
+        self.assertEqual([path.name for path in self.lock.iterdir()], ["nonce"])
+        self.assertEqual(
+            (self.lock / "nonce").read_text(encoding="ascii"), self.launched[1] + "\n"
+        )
+
+    def test_a_second_copy_of_a_worker_neither_writes_nor_replaces_the_receipt(
+        self,
+    ) -> None:
+        self.camera.on_launch = self.start_and_hold
+        self.install()
+        nonce = self.launched[0]
+        worker = inst6400.stage_paths(nonce)["worker"]
+        done = self.camera.cam(inst6400.stage_paths(nonce)["done"])
+        before = self.camera_files()
+        claim = (self.lock / f"worker.{nonce}").read_bytes()
+        self.assertTrue(claim.startswith(f"{self.procs[0].pid} ".encode()))
+        self.camera.run_worker(worker, nonce)  # while the first copy runs
+        self.assertEqual((self.lock / f"worker.{nonce}").read_bytes(), claim)
+        self.assertFalse(done.exists())
+        self.assertEqual(self.camera_files(), before)
+        self.go.touch()
+        self.assertEqual(self.procs[0].wait(timeout=30), 0)
+        receipt = done.read_bytes()
+        self.assertEqual(receipt, inst6400.done_receipt(nonce, "INSTALLED_INERT"))
+        after = self.camera_files()
+        self.camera.run_worker(worker, nonce)  # and after it ended
+        self.assertEqual(done.read_bytes(), receipt)
+        self.assertEqual(self.camera_files(), after)
+        self.assertEqual(list(self.camera.cam("/tmp_bt").iterdir()), [])
+
+    def test_a_run_that_stops_before_the_launch_gives_up_its_lock(self) -> None:
+        real = self.camera.push
+
+        def push(local: Path, remote: str) -> None:
+            if remote.endswith("_worker.sh"):
+                raise inst6400.TransportError("USB gone")
+            real(local, remote)
+
+        with mock.patch.object(self.camera, "push", push):
+            rc, _, err = self.install()
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("lock was given up", err)
+        self.assertFalse(self.lock.exists())
+        rc, _, err = self.install()
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(self.lock.exists())
+
+    def test_a_lock_without_a_holder_is_refused_then_cleared(self) -> None:
+        self.lock.mkdir()
+        rc, _, err = self.run_main(self.UNINSTALL)
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("names no holder", err)
+        self.assert_cleared("a" * 32, "lock_without_holder_removed")
+        self.assert_cleared("a" * 32, "no_lock")
+
+    def test_clear_lock_needs_a_nonce_and_yes_and_reports_a_lost_answer(self) -> None:
+        self.camera.on_launch = self.never_start
+        self.install()
+        nonce = self.launched[0]
+        self.camera.calls.clear()
+        argv = ["--mode", "clear-lock", *OWNER, *DEBUGGER]
+        for extra, reason in (
+            (["--yes"], "--lock-nonce"),
+            (["--yes", "--lock-nonce", "abc"], "--lock-nonce"),
+            (["--lock-nonce", nonce], "plan only"),
+        ):
+            rc, _, err = self.run_main([*argv, *extra])
+            self.assertEqual(rc, inst6400.RC_REFUSED)
+            self.assertIn(reason, err)
+        rc, _, err = self.run_main([*self.UNINSTALL, "--lock-nonce", nonce])
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertEqual(self.camera.calls, [])
+        self.assertTrue(self.lock.exists())
+        with mock.patch.object(
+            self.camera, "exec", side_effect=inst6400.TransportError("USB gone")
+        ):
+            rc, _, err = self.clear_lock(nonce)
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("run clear-lock again", err)
+        self.assert_cleared(nonce, "worker_never_started")
+
+    def test_uninstall_removes_the_temporary_files_of_earlier_runs_only(self) -> None:
+        setting, etc = self.camera.cam("/setting"), self.camera.cam("/etc")
+        leftovers = [
+            folder / f"{name}.sdboot_{nonce}.new"
+            for nonce in ("a" * 32, "b" * 32)
+            for folder, name in (
+                (setting, "disable_sd_boot"),
+                (setting, "mlv2_sd_boot_hook.so"),
+                (setting, "mlv2_sd_boot.sh"),
+                (setting, "mlv2_card_read.elf"),
+                (etc, "ld.so.preload"),
+                (etc, "ld.so.preload.stock_bak"),
+            )
+        ] + [setting / "mlv2_sd_boot_hook.so.new", setting / "disable_sd_boot.tmp"]
+        for path in leftovers:
+            path.write_bytes(b"partial")
+        others = [setting / "other.new", etc / "ld.so.preload.new", etc / "hosts.new"]
+        for path in others:
+            path.write_bytes(b"not ours")
+        rc, _, err = self.run_main(self.UNINSTALL)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([path for path in leftovers if path.exists()], [])
+        self.assertTrue(all(path.read_bytes() == b"not ours" for path in others))
+
+
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh and coreutils")
 class InterruptTests(DebuggerTestCase):
     """Ctrl-C and SIGTERM during a run over the debugger."""
@@ -1045,7 +1365,6 @@ class InterruptTests(DebuggerTestCase):
 
 # Commands the workers use to change state; the sweep fails each call of them in turn.
 MUTATORS = ("cp", "chmod", "mv", "rm", "sync")
-SYSTEM_BIN_PATH = "/usr/bin:/bin"
 
 
 def preload_has_entry(root: Path) -> bool:
@@ -1152,11 +1471,17 @@ class WorkerHostTests(unittest.TestCase):
         fail_at: int = 0,
         *,
         stage_preload: bool = True,
+        lock_nonce: str = NONCE,
         **faults: str,
     ) -> tuple[int, bytes | None, str]:
         """Run ``script`` on ``root``; returns (mutating calls made, done file bytes, call log)."""
         if stage_preload:
             self.stage_preload(script, root)
+        # A lock as the stage exec leaves it; whatever an earlier worker left is gone.
+        shutil.rmtree(root / "tmp_bt")
+        lock = root / LOCK.lstrip("/")
+        lock.mkdir(parents=True)
+        (lock / "nonce").write_text(f"{lock_nonce}\n", encoding="ascii")
         stage = root / "stage"
         (root / "fi-cmp-counter").write_text("0", encoding="ascii")
         done = root / f"done-{self.runs}-{fail_at}"
@@ -1165,7 +1490,7 @@ class WorkerHostTests(unittest.TestCase):
         counter.write_text("0", encoding="ascii")
         log.write_text("", encoding="ascii")
         (stage / "worker.sh").write_bytes(script)
-        env = worker_env(root / "setting", root / "etc", stage, done)
+        env = worker_env(root / "setting", root / "etc", stage, done, lock)
         env.update(
             PATH=f"{self.bin}{os.pathsep}{env['PATH']}",
             FI_COUNTER=str(counter),
@@ -1187,11 +1512,20 @@ class WorkerHostTests(unittest.TestCase):
     def sweep(
         self, script: bytes, make_root: Callable[[], Path]
     ) -> list[tuple[int, Path, bytes | None]]:
-        """Fail the 1st, 2nd, ... mutating call until a run makes fewer calls (the clean run, last)."""
+        """Fail the 1st, 2nd, ... mutating call until a run makes fewer calls (the clean run, last).
+
+        A failure in giving up the lock comes after the success receipt: it is checked here, not returned.
+        """
         results = []
         for fail_at in itertools.count(1):
             root = make_root()
-            calls, done, _ = self.run_worker(script, root, fail_at)
+            calls, done, log = self.run_worker(script, root, fail_at)
+            if re.search(
+                rf"^{fail_at} (mv|rm) .*a6400_sdboot\.lock", log, re.MULTILINE
+            ):
+                assert done is not None
+                self.assertTrue(done.startswith(b"__A6400_SDBOOT_DONE__:"), done)
+                continue
             results.append((fail_at, root, done))
             if calls < fail_at:
                 return results
@@ -1221,14 +1555,18 @@ class WorkerHostTests(unittest.TestCase):
     ) -> None:
         script = self.install_script(inert=True)
         _, _, log = self.run_worker(script, self.tree(LAUNCHER_LINE + b"\n"))
-        for change in (
-            "disable_sd_boot.tmp",
-            "mlv2_sd_boot_hook.so.new",
-            "mlv2_sd_boot.sh.new",
-            "mlv2_card_read.elf.new",
-            "ld.so.preload.new",
+        for changed in (
+            "disable_sd_boot",
+            "mlv2_sd_boot_hook.so",
+            "mlv2_sd_boot.sh",
+            "mlv2_card_read.elf",
+            "ld.so.preload.stock_bak",
+            "ld.so.preload",
         ):
-            self.assertRegex(log, rf"mv -f \S*{re.escape(change)} ")
+            temporary = f"{changed}.sdboot_{self.NONCE}.new"
+            self.assertRegex(
+                log, rf"mv -f \S*/{re.escape(temporary)} \S*/{re.escape(changed)}\n"
+            )
         self.assertGreaterEqual(log.count(" sync"), 3)
         results = self.sweep(script, lambda: self.tree(LAUNCHER_LINE + b"\n"))
         self.assertGreater(len(results), 10)
@@ -1267,9 +1605,9 @@ class WorkerHostTests(unittest.TestCase):
             for line in calls
             if re.search(r" rm -f \S*disable_sd_boot$", line)
         )
-        # Only the last sync and the done receipt's rename follow it.
+        # Only the last sync, the done receipt's rename and the lock's removal follow it.
         self.assertEqual(
-            [line.split()[1] for line in calls[marker_rm:]], ["sync", "mv"]
+            [line.split()[1] for line in calls[marker_rm:]], ["sync", "mv", "mv", "rm"]
         )
         results = self.sweep(script, lambda: self.tree(LAUNCHER_LINE + b"\n"))
         for fail_at, root, done in results[:-1]:
@@ -1624,6 +1962,9 @@ class CommandLimitTests(unittest.TestCase):
         for command in (
             inst6400.stage_command(nonce),
             inst6400.launch_command(inst6400.stage_paths(nonce)["worker"], nonce),
+            inst6400.unlock_command(nonce, claimed=True),
+            inst6400.unlock_command(nonce, claimed=False),
+            inst6400.unlock_empty_command(nonce),
         ):
             self.assertLess(len(command.encode()), 4064)
             self.assertNotIn('"', command)

@@ -531,7 +531,11 @@ class Ilce6400InstallerTests(unittest.TestCase):
             )
             uninst_sh = inst6400.build_worker_script(mode="uninstall", nonce=nonce)
 
+            lock = tdir / "sdboot.lock"
+
             def stage_preload(change: Callable[[bytes], bytes]) -> None:
+                lock.mkdir()  # the worker before gave it up
+                (lock / "nonce").write_text(f"{nonce}\n", encoding="ascii")
                 original = (etc / "ld.so.preload").read_bytes()
                 (stage / f"sdboot_{nonce}_preload_original").write_bytes(original)
                 (stage / f"sdboot_{nonce}_preload_expected").write_bytes(
@@ -547,6 +551,7 @@ class Ilce6400InstallerTests(unittest.TestCase):
                 MLV2_TEST_STAGE_DIR=str(stage),
                 MLV2_TEST_DONE_FILE=str(done_file),
                 MLV2_TEST_OUT_LOG=str(out_log),
+                MLV2_TEST_LOCK=str(lock),
                 MLV2_TEST_SKIP_MOUNT_CHECK="1",
             )
             stage_preload(inst6400.preload_with_entry)
