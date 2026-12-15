@@ -219,22 +219,23 @@ class StatusSnapshot:
 
 STATUS_SNAPSHOT = StatusSnapshot(
     schema_version=1,
-    as_of="2026-12-11",
+    as_of="2026-12-14",
     latest=EvidenceRef(
-        evidence_id="E9890",
-        path="docs/evidence/9890-libmpr-retained-avc-count-and-media-timelines.md",
-        date="2026-12-11",
-        title="Retained AVC sizing and MP4 timelines",
+        evidence_id="E2600001",
+        path="docs/evidence/2600001-ilce-6400-8260-tmp-bt-is-1-mib-in-qemu.md",
+        date="2026-12-14",
+        title="ILCE-6400 8.2.6.0 mounts /tmp_bt at 1 MiB (QEMU)",
         demonstrated=(
-            "Accounts for one original avcC sizing dependency from retained E9826 results: the branchless M9R row 0x00859060 reads the 32-bit SPS/PPS count at vector +4, stores it through the output pointer and returns zero; both direct call sites obtain the counts before the length loops and the retained E9826 size and byte checks cover the count pairs 0/0, 1/1, 2/2 and 1/2. "
-            "The row moves from DECOMPILED to SPEC_READY. A host audit reconciles the sample tables and edit lists of 21 retained stock XAVC S clips: all agree on 1920 x 1080 H.264 with a 60,000-tick clock and 1,001 ticks per sample, reconstructed extents lie within mdat and match the demuxer packet positions, the stss list matches keyframe flags, and the legacy-generated.mp4 fixture shares one SHA-256 with both exported MAH00001.MP4 copies."
+            "In QEMU sony-a6400 running the ILCE-6400 2.00 build (8.2.6.0) from one owner's flash copy, the firmware mounts /tmp_bt at 1 MiB. "
+            "The SD boot package with the 620,732-byte static guard needs about 1.43 MB there and a traced worker stopped at 'No space left on device'. "
+            "The package with the 13,408-byte small guard unpacked and installed Mod Loader v2 in one boot."
         ),
         boundary=(
-            "Static decoding of the retained ILCE-6400 v2.00 libmpr.so and host-side media inspection; no camera, USB, SD or /dev/mem access and no QEMU run. "
-            "The two host comparisons carry zero maturity credit; native generation of legacy MP4 and file-facing IFO behavior still require original ownership evidence. "
-            "The neighboring lookup miss and out-of-range returns and the vector-append capacity-growth and error branches are untested."
+            "Emulator only, one flash copy and one build; the /tmp_bt size on the physical camera was not read. "
+            "Airplane Mode had to be set to Off in the menu by hand, so a start from power-on without keys was not shown. "
+            "One of two installs with the small guard succeeded; the other failed with MLV2_RESULT=-93 freeze."
         ),
-        tier="OFFLINE STATIC ANALYSIS",
+        tier="OFFLINE QEMU",
     ),
     headline="ILCE-6700 kernel boot & partitions | ILCE-6400A SD boot & 10 mods | ILCE-6100 MLCR & Film Sims",
     cards=(

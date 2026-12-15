@@ -1,4 +1,4 @@
-# E2600001: the ILCE-6400 8.2.6.0 firmware mounts `/tmp_bt` at 1 MiB (QEMU)
+# E2600001 - the ILCE-6400 8.2.6.0 firmware mounts `/tmp_bt` at 1 MiB (QEMU)
 
 2026-12-14. Emulator only; not checked on a camera. In the `sony-a6400` QEMU machine running the ILCE-6400 2.00 build (8.2.6.0) from one owner's flash copy, the firmware mounted `/tmp_bt` at 1 MiB. An SD boot package with the 620,732-byte static guard does not unpack there. The same build with the 13,408-byte small guard unpacked and installed Mod Loader v2 in one boot.
 
