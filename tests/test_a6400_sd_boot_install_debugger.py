@@ -987,6 +987,145 @@ class InstallOverDebuggerTests(DebuggerTestCase):
 
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class ExitCodeTests(DebuggerTestCase):
+    """Once a worker was launched, exit 3 means that every file was read back; anything less is exit 4."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receipt = self.take_backup()
+        self.out = self.artifacts("exit-code-run")
+
+    def install(self) -> tuple[int, str, str]:
+        return self.run_main(
+            self.install_argv(
+                self.receipt, "--inert", "--yes", "--output-dir", str(self.out)
+            )
+        )
+
+    def worker_fails(self, worker: str, nonce: str) -> None:
+        self.camera.cam(f"/tmp/jiritsu/sdboot_{nonce}.done").write_text(
+            f"__A6400_SDBOOT_FAIL__:{nonce}:stage_hook_sha\n", encoding="ascii"
+        )
+
+    def assert_unknown(self, rc: int, err: str) -> None:
+        self.assertEqual(rc, inst6400.RC_UNKNOWN, err)
+        self.assertIn("UNKNOWN", err)
+        self.assertIn("do not reboot", err)
+
+    def test_a_worker_failure_with_an_unreadable_readback_is_unknown(self) -> None:
+        self.camera.on_launch = self.worker_fails
+        for fault in (
+            inst6400.TransportError("USB gone"),
+            OSError(28, "No space left on device"),
+        ):
+            with self.subTest(fault=fault):
+                self.camera.reboot()
+                self.out = self.artifacts(f"unreadable-{type(fault).__name__}")
+                self.camera.read_faults = {"/etc/ld.so.preload.stock_bak": fault}
+                rc, _, err = self.install()
+                self.assert_unknown(rc, err)
+                self.assertIn("stage_hook_sha", err)
+                record = json.loads(
+                    (self.out / "run-receipt.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(record["outcome"], "unknown")
+
+    def test_an_interrupted_readback_after_a_worker_failure_is_unknown(self) -> None:
+        self.camera.on_launch = self.worker_fails
+        self.camera.read_faults = {
+            "/setting/disable_sd_boot": cast("Any", KeyboardInterrupt("SIGINT"))
+        }
+        rc, _, err = self.install()
+        self.assert_unknown(rc, err)
+        self.assertIn("read-back interrupted", err)
+
+    def test_a_local_error_after_the_launch_is_unknown(self) -> None:
+        full = OSError(28, "No space left on device")
+
+        def local_disk_full(worker: str, nonce: str) -> None:
+            self.camera.run_worker(worker, nonce)
+            self.camera.read_faults = {at.format(nonce=nonce): full}
+
+        self.camera.on_launch = local_disk_full
+        for at in (
+            "/tmp/jiritsu/sdboot_{nonce}.done",  # while polling
+            "/setting/mlv2_sd_boot.sh",  # in the read-back after the success receipt
+        ):
+            with self.subTest(at):
+                self.out = self.artifacts(f"full-{at.count('done')}")
+                self.camera.read_faults = {}
+                rc, _, err = self.install()
+                self.assert_unknown(rc, err)
+                self.assertIn("No space left", err)
+
+    def test_a_local_error_before_the_launch_is_a_known_state(self) -> None:
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(self.camera, "push", side_effect=full):
+            rc, _, err = self.install()
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("no worker was launched", err)
+        self.assertFalse(self.camera.cam(LOCK).exists())
+        self.out = self.artifacts("lock-not-given-up")
+        self.camera.read_faults = {f"{LOCK}/nonce": full}
+        with mock.patch.object(self.camera, "push", side_effect=full):
+            rc, _, err = self.install()
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("may still be held", err)
+        self.assertIn("--mode clear-lock --lock-nonce", err)
+        self.assertTrue(self.camera.cam(LOCK).exists())
+        self.out = self.artifacts("before-the-stage")
+        self.camera.read_faults = {"/etc/ld.so.preload": full}
+        rc, _, err = self.install()
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("nothing was changed on the camera", err)
+
+    def test_the_warning_and_exit_code_survive_a_record_that_cannot_be_saved(
+        self,
+    ) -> None:
+        def block_record() -> None:
+            (self.out / "run-receipt.json").mkdir()
+
+        def unknown(worker: str, nonce: str) -> None:
+            block_record()  # and the worker never writes its receipt
+
+        def failed(worker: str, nonce: str) -> None:
+            block_record()
+            self.worker_fails(worker, nonce)
+
+        def succeeded(worker: str, nonce: str) -> None:
+            block_record()
+            self.camera.run_worker(worker, nonce)
+
+        for name, on_launch, expected in (
+            ("unknown", unknown, inst6400.RC_UNKNOWN),
+            ("failed", failed, inst6400.RC_FAILED),
+            ("succeeded", succeeded, 0),
+        ):
+            with self.subTest(name):
+                self.out = self.artifacts(f"unsaved-{name}")
+                self.camera.reboot()
+                self.camera.on_launch = on_launch
+                rc, out, err = self.install()
+                self.assertEqual(rc, expected, err)
+                self.assertIn("could not be saved", err)
+                self.assertEqual("do not reboot" in err, name == "unknown")
+                self.assertEqual('"installed_inert"' in out, name == "succeeded")
+
+    def test_the_report_says_when_the_preload_no_longer_starts_the_debugger(
+        self,
+    ) -> None:
+        def lose_the_line(worker: str, nonce: str) -> None:
+            self.worker_fails(worker, nonce)
+            (self.camera.root / "etc/ld.so.preload").write_bytes(b"")
+
+        self.camera.on_launch = lose_the_line
+        rc, _, err = self.install()
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("DOES NOT START THE USB DEBUGGER", err)
+        self.assertIn("repair-preload", err)
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
 class RepairPreloadTests(DebuggerTestCase):
     """The saved original preload goes back over a damaged one, and nothing else changes."""
 

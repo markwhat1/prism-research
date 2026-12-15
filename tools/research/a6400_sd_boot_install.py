@@ -119,7 +119,8 @@ LAUNCH_TAG = "__A6400_SDBOOT_LAUNCHED__"
 DONE_TAG = "__A6400_SDBOOT_DONE__"
 FAIL_TAG = "__A6400_SDBOOT_FAIL__"
 # Exit codes of the debugger modes: refused, or interrupted before the stage, so no camera change; stopped
-# with a known state; stopped with the camera state unknown, an interrupt once the stage began included.
+# with a known state, every file read back if a worker was launched; stopped with the camera state unknown: an
+# interrupt once the stage began, and after the launch any lost answer, local error or incomplete read-back.
 RC_REFUSED = 2
 RC_FAILED = 3
 RC_UNKNOWN = 4
@@ -768,7 +769,10 @@ class Refused(Exception):
 
 
 class RunFailed(Exception):
-    """Stopped with a known camera state (a worker failure receipt, a read-back mismatch, a failed read)."""
+    """Stopped with a known camera state (a worker failure receipt, a read-back mismatch, a failed read).
+
+    After the launch that holds only if the read-back for the report is complete; if not, the state is unknown.
+    """
 
 
 class StateUnknown(Exception):
@@ -1047,7 +1051,7 @@ def lock_refusal(session: CameraSession) -> str:
         if re.fullmatch(r"[0-9a-f]{32}", holder) is None:
             return f"the installer lock {LOCK_PATH} holds {holder!r}, not a run's nonce"
         receipt = terminal_receipt(session, holder)
-    except TransportError as exc:
+    except (TransportError, OSError, ValueError) as exc:
         return f"the installer lock {LOCK_PATH} is taken and its holder could not be read ({exc})"
     return (
         f"run {holder} holds the installer lock {LOCK_PATH}; "
@@ -1065,7 +1069,7 @@ def release_own_lock(session: CameraSession, nonce: str) -> str:
         if answer.output.strip() == f"{UNLOCK_TAG}:{nonce}:OK":
             return "this run's installer lock was given up"
         problem = f"status {answer.status}, output {answer.output.strip()!r}"
-    except TransportError as exc:
+    except (TransportError, OSError, ValueError) as exc:
         problem = str(exc)
     return (
         f"this run's installer lock may still be held ({problem}): "
@@ -1153,12 +1157,15 @@ def wait_for_done(
         )
 
 
-def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[str]:
-    """Best-effort read-back of everything the worker touches, for a report after a failure.
+def read_back_state(
+    session: CameraSession, signals: InterruptSignals
+) -> tuple[list[str], bool]:
+    """Read back everything the worker touches, for a report after a failure; False when any file was not read.
 
     One more interrupt ends it early, so a camera that no longer answers cannot hold up the record.
     """
     lines = []
+    complete = True
     for remote in (
         *COMPANION_DESTS.values(),
         DISABLE_MARKER,
@@ -1169,22 +1176,28 @@ def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[s
             signals.held = False
             data = session.read_or_none(remote, "state")
             signals.held = True
-        except TransportError as exc:
+        except (TransportError, OSError, ValueError) as exc:
             signals.held = True
+            complete = False
             lines.append(f"  {remote}: not readable ({exc})")
             continue
         except KeyboardInterrupt:
+            complete = False
             lines.append(
                 f"  read-back interrupted at {remote}; it and the files after it were not read"
             )
             break
+        if remote == PRELOAD_PATH and preload_debugger_problems(data):
+            lines.append(
+                f"  {remote}: DOES NOT START THE USB DEBUGGER; use --mode repair-preload before any restart"
+            )
         if data is None:
             lines.append(f"  {remote}: absent")
         elif remote in (PRELOAD_PATH, STOCK_BAK_PATH):
             lines.append(f"  {remote}: {data!r}")
         else:
             lines.append(f"  {remote}: {len(data)} bytes, sha256 {sha256_bytes(data)}")
-    return lines
+    return lines, complete
 
 
 def run_install(
@@ -1733,7 +1746,18 @@ def run_debugger_mode(
         "nonce": nonce,
         "inert": bool(args.inert),
     }
-    out_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        return refuse(f"cannot make {out_dir}: {exc}; nothing was sent to the camera")
+
+    def warn_unknown() -> None:
+        print(
+            f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
+            "reboot, power-cycle or pull the battery while the state is unknown.",
+            file=sys.stderr,
+        )
+
     with InterruptSignals() as signals:
         session: CameraSession | None = None
         try:
@@ -1776,6 +1800,18 @@ def run_debugger_mode(
                 raise StateUnknown(
                     f"interrupted ({exc}) after the stage began; the worker may be running"
                 ) from exc
+            except (OSError, ValueError, RuntimeError) as exc:
+                # A local file, or anything else no step expected: what it means depends on how far the run was.
+                problem = f"unexpected error ({type(exc).__name__}: {exc})"
+                if session is None or not session.stage_begun:
+                    raise Refused(f"{problem} before the stage exec") from exc
+                if session.launch_begun:
+                    raise StateUnknown(
+                        f"{problem} after the worker was launched"
+                    ) from exc
+                raise RunFailed(
+                    f"{problem}; no worker was launched and nothing under /setting or /etc was changed"
+                ) from exc
         except Refused as exc:
             signals.held = True
             record.update(outcome="refused", error=str(exc))
@@ -1789,11 +1825,7 @@ def run_debugger_mode(
                 file=sys.stderr,
             )
             if unknown:
-                print(
-                    f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
-                    "reboot, power-cycle or pull the battery while the state is unknown.",
-                    file=sys.stderr,
-                )
+                warn_unknown()
             state_lines: list[str] = []
             if mode not in ("backup-etc", "clear-lock") and session is not None:
                 if session.launch_begun:
@@ -1810,7 +1842,14 @@ def run_debugger_mode(
                     )
                 print(f"{mode}: {lock_note}", file=sys.stderr)
                 record["lock"] = lock_note
-                state_lines = read_back_state(session, signals)
+                state_lines, complete = read_back_state(session, signals)
+                if session.launch_begun and not complete and not unknown:
+                    unknown = True
+                    print(
+                        f"{mode}: the worker was launched and not every file could be read back",
+                        file=sys.stderr,
+                    )
+                    warn_unknown()
                 print(f"{mode}: camera state read back now:", file=sys.stderr)
                 print("\n".join(state_lines), file=sys.stderr)
             record.update(
@@ -1827,8 +1866,17 @@ def run_debugger_mode(
 
 
 def _write_record(out_dir: Path, record: dict[str, object]) -> None:
-    with open(out_dir / "run-receipt.json", "x", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, indent=2, default=str) + "\n")
+    """Save the run's record; a failure is reported and never changes the exit code, which is about the camera."""
+    path = out_dir / "run-receipt.json"
+    try:
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, indent=2, default=str) + "\n")
+    except (OSError, ValueError) as exc:
+        print(
+            f"{record['mode']}: the record {path} could not be saved ({exc}); keep this output instead. "
+            f"Outcome: {record.get('outcome')}",
+            file=sys.stderr,
+        )
 
 
 def main(
