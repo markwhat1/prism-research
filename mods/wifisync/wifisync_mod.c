@@ -4563,8 +4563,10 @@ static void copy_val(char *dst, uint32_t cap, const char *v, uint32_t n) {
  * folder= line. Only ws_on() stores that in custom_folder: ws_cfg() runs on
  * the menu thread while the worker reads custom_folder, and clearing it
  * there for a moment let the worker switch folders and drop the delivered
- * record. */
-static int load_config(ws_config *c) {
+ * record. *sd_read: 1 when wifisync.cfg itself was opened and read with a
+ * positive length; 0 when it is missing, empty or unreadable (config_default
+ * is logged only when the open fails), whatever a STA overlay file gave. */
+static int load_config(ws_config *c, uint32_t *sd_read) {
     char path[WS_PATH_MAX];
     void *h = 0;
     char buf[WS_CFG_MAX];         /* the whole file (WS_CFG_MAX - 1 bytes read) */
@@ -4572,6 +4574,7 @@ static int load_config(ws_config *c) {
     uint32_t i = 0;
     int folder = 0;
     cfg_defaults(c);
+    *sd_read = 0;
     WS_STATE->pin_cfg.why = WS_PIN_E_CFG_ABSENT;
     if (WS_STATE->fsys.ready && sd_path(pre, path, sizeof(path)) == 0 &&
         WS_STATE->fsys.open(path, (uint32_t *)&h, 1) == 0) {
@@ -4582,6 +4585,7 @@ static int load_config(ws_config *c) {
             folder = ws_parse_cfg(c, buf);
             /* wl_reg_on=: the Wi-Fi power pin of this unit, if the owner wrote it. */
             (void)ws_pin_cfg_scan(buf, (uint32_t)n, &WS_STATE->pin_cfg);
+            *sd_read = 1;
             platform_log("config_sd", (uint32_t)n);
         }
     } else {
@@ -5027,15 +5031,40 @@ static __attribute__((noinline)) void found_log(const struct ws_found *f) {
     }
 }
 
+/* The loader's auto-on from the SD package (MLv2 SD boot). The SD worker
+ * writes SD_MANAGED_MARK before its guard install; the core then switches
+ * WiFiSync ON at the first menu root event, with the same ON call a menu
+ * press makes. WiFiSync tells it apart without a core change: it is the
+ * first ON of this boot (no ON_SEEN_MARK yet; /tmp_bt is RAM, so a battery
+ * pull clears it) while SD_MANAGED_MARK exists. Every first ON writes the
+ * marker, refused or not, so any later ON of this boot (OFF then ON from the
+ * menu) goes on as before. Returns 1 for that first ON. */
+#define ON_SEEN_MARK    "/tmp_bt/wifisync/on_seen"
+#define SD_MANAGED_MARK "/tmp_bt/mlv2/sd-managed"
+static int sd_autostart_on(void) {
+    int fd = ml_open(ON_SEEN_MARK, O_RDONLY);
+    if (fd >= 0) {
+        ml_close(fd);
+        return 0;
+    }
+    if (write_file(ON_SEEN_MARK, "1\n", 2u, 0) != 0) platform_log("on_seen_write_failed", 0);
+    fd = ml_open(SD_MANAGED_MARK, O_RDONLY);
+    if (fd < 0) return 0;
+    ml_close(fd);
+    platform_log("sd_autostart", 1);
+    return 1;
+}
+
 /* Decide this ON. Returns 0: go on, *cfg read, the capture hook planned when
  * one is used (*watch_why: why the card watcher runs instead, 0 when it does
  * not), the suspend writer and the Wi-Fi pin chosen; -1: refused and logged,
- * nothing of the camera written. */
-static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_why) {
+ * nothing of the camera written. sd_auto: the loader's auto-on from the SD
+ * package (sd_autostart_on), refused without a wifisync.cfg read from the card. */
+static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_why, int sd_auto) {
     struct ws_found *f = &WS_STATE->found;
     const ws_camera_profile *p;
     uint8_t jump[WS_CAPTURE_LEN];
-    uint32_t differs = 0, found = 0, resolved = 0, k, n;
+    uint32_t differs = 0, found = 0, resolved = 0, k, n, sd_read = 0;
     int prc, shadow, p_site, p_susp, r_susp, listed;
 
     identity_read();
@@ -5075,7 +5104,14 @@ static __attribute__((noinline)) int on_prepare(ws_config *cfg, uint32_t *watch_
         WS_STATE->fsys.ready = 1;
     }
     if (WS_STATE->fsys.ready) resolved |= WS_RES_FSYS;
-    WS_STATE->custom_folder = (uint32_t)load_config(cfg);
+    WS_STATE->custom_folder = (uint32_t)load_config(cfg, &sd_read);
+    /* The SD auto-start with no wifisync.cfg read (missing, empty or
+     * unreadable; a STA overlay alone does not count): stay off rather than
+     * start the default hotspot, which the office puller cannot see. */
+    if (sd_auto && !sd_read) {
+        platform_log("autostart_no_cfg", 0);
+        return -1;
+    }
     /* resolver=shadow: the profile decides and the resolver must agree. With
      * no profile there is nothing to shadow: the resolver's values are the
      * only ones (and the trust table below limits what they may do). */
@@ -5264,7 +5300,7 @@ __attribute__((used)) void ws_on(int on) {
     uint32_t standby_cfg, listing_cut = 0, watch_why = 0;
     ws_fs_ops fs;
     ws_platform plat;
-    int saved_ack;
+    int saved_ack, sd_auto;
 
     if (WS_STATE->magic != WS_BSS_MAGIC) {
         uint8_t saved_cfg[8];
@@ -5322,6 +5358,7 @@ __attribute__((used)) void ws_on(int on) {
     }
 
     platform_log("mod_on", 0);
+    sd_auto = sd_autostart_on();              /* before any refusal: on_seen is written */
     switch (ws_on_gate(WS_STATE->ready, WS_STATE->worker_running)) {
     case WS_ON_ALREADY:
         platform_log("on_already_active", 0);
@@ -5385,7 +5422,7 @@ __attribute__((used)) void ws_on(int on) {
      * body, the camera profile, the resolver's findings, wifisync.cfg, the
      * Wi-Fi power pin; then the trust table says how far ON may go
      * (on_prepare, above). The suspend hook is written last, below. */
-    if (on_prepare(&cfg, &watch_why) != 0) {
+    if (on_prepare(&cfg, &watch_why, sd_auto) != 0) {
         /* Refused, nothing of the camera written. The Fsys entries it chose
          * are not used either: a later submenu change (ws_cfg) reads no
          * wifisync.cfg through them. */
@@ -5569,8 +5606,9 @@ __attribute__((used)) void ws_on(int on) {
 
 __attribute__((used)) void ws_cfg(int reason) {
     ws_config cfg;
+    uint32_t sd_read;
     if (!WS_STATE->fsys.ready) return;
-    (void)load_config(&cfg);                  /* folder= takes effect at the next ON */
+    (void)load_config(&cfg, &sd_read);        /* folder= takes effect at the next ON */
     apply_submenu(&cfg);
     /* This ON fell back from STA to the AP: the card still says mode=sta,
      * the session stays AP until OFF (ws_sta_fallback()). */

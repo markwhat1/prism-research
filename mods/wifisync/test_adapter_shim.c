@@ -232,19 +232,21 @@ static int  g_ff_file;                 /* 1: Fsys_Open works and Fsys_Read gives
 static void (*g_ff_on_read)(void);     /* called once, inside the first Fsys_Read */
 static uint32_t g_ff_opens;            /* Fsys_Open calls */
 static char g_ff_paths[512];           /* the paths Fsys_Open was given, one per line */
+static const char *g_ff_absent;        /* when set, the one path Fsys_Open does not find */
 static int ff_open(const char *path, uint32_t *handle, int flags) {
     size_t n = strlen(g_ff_paths);
     (void)flags;
     g_ff_opens++;
     snprintf(g_ff_paths + n, sizeof(g_ff_paths) - n, "%s\n", path);
-    if (!g_ff_file) return -1;
+    if (!g_ff_file || (g_ff_absent && !strcmp(path, g_ff_absent))) return -1;
     *handle = 77u;
     return 0;
 }
 static const char *g_ff_text;          /* when set, what Fsys_Read gives (A:/mods/wifisync.cfg) */
+static int g_ff_read_fail;             /* 1: Fsys_Read fails after a good Fsys_Open */
 static int ff_read(int h, void *buf, int32_t len) {
     (void)h;
-    if (!g_ff_file) return -1;
+    if (!g_ff_file || g_ff_read_fail) return -1;
     if (g_ff_text) {
         int32_t n = (int32_t)strlen(g_ff_text);
         if (n > len) n = len;
@@ -454,6 +456,8 @@ static void fresh(void) {
     shim_reset();
     g_ff_file = 0;
     g_ff_text = 0;
+    g_ff_read_fail = 0;
+    g_ff_absent = 0;
     g_ff_on_read = 0;
     g_ff_opens = 0;
     g_ff_paths[0] = 0;
@@ -3260,6 +3264,74 @@ static void t_sd_no_profile(void) {
     shim_sd_default();
 }
 
+/* ---- the loader's auto-on from the SD package (MLv2 SD boot) -------------
+ * The SD worker writes an empty /tmp_bt/mlv2/sd-managed before its guard
+ * install (sd_boot_ilce6400.sh); the core then switches WiFiSync ON at the
+ * first menu root event. That first ON of the boot, with no wifisync.cfg read
+ * from the card, stays off (autostart_no_cfg) instead of starting the default
+ * hotspot. /tmp_bt is RAM: shim_reset() is the battery pull. */
+static int on_seen(void) { return shim_file_get("/tmp_bt/wifisync/on_seen") != 0; }
+static void sd_auto_on(const char *cfg_text) {
+    fresh();
+    shim_file_put("/tmp_bt/mlv2/sd-managed", "");
+    watcher_on(cfg_text);
+}
+static void t_sd_autostart(void) {
+    sd_auto_on(0);
+    chk("sd_autostart_cfg_missing_refused", log_is("autostart_no_cfg", 0) && nothing_written() && on_seen());
+
+    /* The card's wifisync.cfg read: the auto-start goes on with its settings. */
+    sd_auto_on("ssid=OFFICE-CAM\npsk=synthetic-pass-1\n");
+    chk("sd_autostart_with_cfg_starts", shim_log_has("sd_autostart") && shim_log_has("config_sd") &&
+                                        !shim_log_has("autostart_no_cfg") && shim_log_has("ap_call_up") &&
+                                        shim_log_has("mod_active") && eff_cfg_has("ssid=OFFICE-CAM\n") && on_seen());
+
+    /* An empty wifisync.cfg: opened, nothing read (no config_default either). */
+    sd_auto_on("");
+    chk("sd_autostart_cfg_empty_refused", log_is("autostart_no_cfg", 0) && !shim_log_has("config_sd") &&
+                                          !shim_log_has("config_default") && nothing_written() && on_seen());
+
+    /* wifisync.cfg opened, then Fsys_Read fails. */
+    fresh();
+    shim_file_put("/tmp_bt/mlv2/sd-managed", "");
+    g_ff_read_fail = 1;
+    watcher_on("ssid=OFFICE-CAM\npsk=synthetic-pass-1\n");
+    chk("sd_autostart_cfg_read_failed_refused", log_is("autostart_no_cfg", 0) && !shim_log_has("config_sd") &&
+                                                !shim_log_has("config_default") && nothing_written() && on_seen());
+
+    /* No wifisync.cfg, only a STA overlay (A:/mods/ws_sta.cfg, read): still refused. */
+    fresh();
+    shim_file_put("/tmp_bt/mlv2/sd-managed", "");
+    g_ff_absent = "A:/mods/wifisync.cfg";
+    watcher_on("mode=sta\nsta_ssid=Office\nsta_psk=synthetic-pass-1\n");
+    chk("sd_autostart_sta_overlay_only_refused", log_is("autostart_no_cfg", 0) && shim_log_has("config_default") &&
+                                                 shim_log_has("config_sta_sd") && !shim_log_has("config_sd") &&
+                                                 nothing_written() && on_seen());
+
+    /* After the refusal the menu still shows ON (the core set enabled before
+     * calling ON). OFF then ON from the menu, as the core does them (OFF
+     * calls ws_on(0); ON runs load_code(), which zeroes the state, then
+     * ws_on(1)): a later ON of this boot, the default hotspot as before. */
+    sd_auto_on(0);
+    watcher_off();
+    loader_reload_keep_files();
+    watcher_on(0);
+    chk("sd_autostart_refused_then_off_on_hotspot",
+        log_lines_with("autostart_no_cfg") == 1u && log_lines_with("sd_autostart") == 1u &&
+        shim_log_has("mod_off") && shim_log_has("ap_call_up") && shim_log_has("mod_active") &&
+        eff_cfg_has("mode=ap\nssid=A6400-5G-SYNC\n"));
+    watcher_off();
+
+    /* No sd-managed (a Mod Manager install), no wifisync.cfg: the first ON
+     * starts the default hotspot as before, and writes on_seen. */
+    fresh();
+    watcher_on(0);
+    chk("no_sd_managed_no_cfg_hotspot", !shim_log_has("sd_autostart") && !shim_log_has("autostart_no_cfg") &&
+                                        shim_log_has("config_default") && shim_log_has("ap_call_up") &&
+                                        shim_log_has("mod_active") && eff_cfg_has("mode=ap\nssid=A6400-5G-SYNC\n") &&
+                                        on_seen());
+}
+
 static void t_isp_writes(void) {
     static const char tone[] = "{\"contrast\":20,\"shadows\":-10}";
     static const char matrix[] = "{\"a0\":[1024,0,0,0,1024,0,0,0,1024]}";
@@ -3380,6 +3452,7 @@ int shim_run_all(void) {
     t_isp_writes();
     t_sd_drive();
     t_sd_no_profile();
+    t_sd_autostart();
     printf("checks=%d failures=%d\n", g_checks, g_fail);
     return g_fail;
 }
