@@ -16,11 +16,11 @@ import io
 import json
 import os
 import shutil
-import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -40,7 +40,7 @@ JOINT_HOOK = b"\x7fELF/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/
 WIFISYNC = (
     struct.pack("<III32s", 0x444F4D53, 2, 0x2C, b"WiFiSync") + b"autostart_no_cfg\0"
 )
-NEED = ("sh", "sha1sum", "sha256sum", "cut", "tar")
+NEED = ("sh", "sha1sum", "sha256sum", "cut", "tar", "cmp", "dd", "grep", "flock")
 
 
 class SyntheticParts:
@@ -132,9 +132,24 @@ class RehearsalTests(unittest.TestCase):
         self.parts = SyntheticParts()
         self.printed = ""
 
-    def rehearse(self) -> tuple[int, str]:
+    def rehearse(self, patch: str = "") -> tuple[int, str]:
+        """Rehearse with an installer that runs ``patch`` on its own module ``m`` before ``main()``.
+
+        It also waits 8 seconds for a worker's receipt, not 180: one step lets that time run out.
+        """
+        code = (
+            "from tools.research import a6400_sd_boot_install as m\n"
+            "m.wait_for_done.__kwdefaults__.update(timeout=8.0, interval=0.1)\n"
+            f"{patch}\nraise SystemExit(m.main())\n"
+        )
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        with (
+            mock.patch.object(
+                rehearsal, "INSTALLER_COMMAND", (sys.executable, "-c", code)
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
+        ):
             rc = rehearsal.main(
                 ["--out", str(self.out)], parts=self.parts, now=lambda: NOW
             )
@@ -180,24 +195,32 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(
             (self.run_dir() / "camera/etc/ld.so.preload").read_bytes(), DEBUGGER_LINE
         )
-        # Both damaged preloads were repaired, and the result says so.
-        for kind in ("empty", "missing"):
+        # Every damaged preload was repaired, and the result says so.
+        for kind in ("empty", "missing", "near-copy"):
             self.assertIn(f"{kind} preload: uninstall refused with exit 2", text)
             self.assertIn(
                 f"after the repair of the {kind} preload: `{DEBUGGER_LINE!r}`", text
             )
             repaired = self.run_dir() / f"camera-preload-{kind}/etc/ld.so.preload"
             self.assertEqual(repaired.read_bytes(), DEBUGGER_LINE)
-        # The dead run's lock was cleared on its own camera, the only one that ever had the stop hook.
-        self.assertIn("clear-lock with that nonce then exited 0", text)
-        self.assertIn("a stand-in mv stopped it with SIGSTOP", text)
-        cameras = sorted(self.run_dir().glob("camera*"))
-        self.assertIn(self.run_dir() / "camera-dead-run", cameras)
-        for camera in cameras:
-            self.assertFalse((camera / rehearsal.STOP_DIR).exists(), camera)
-            left = list((camera / "etc").glob("*.sdboot_*"))
-            self.assertEqual(len(left), int(camera.name == "camera-dead-run"), left)
+        # Each killed or late worker had its own camera, and nothing of it is left.
+        self.assertIn("uninstall exited 0 and the next install exited 0", text)
+        self.assertIn("the install ended at its own time limit with exit 4", text)
+        self.assertIn("the old worker then ran, stopped with run_not_open", text)
+        cameras = {path.name: path for path in self.run_dir().glob("camera*")}
+        for name in ("killed-shell", "killed-before-sync", "late-worker"):
+            self.assertIn(f"camera-{name}", cameras)
+        for camera in cameras.values():
+            self.assertFalse((camera / rehearsal.HOLD_DIR).exists(), camera)
+            self.assertEqual(list((camera / "etc").glob("*.sdboot_*")), [])
         self.assert_no_worker_left()
+        # The result keeps what ran apart from what did not, and the hook is on the second list.
+        ran, modelled = text.partition("## What ran")[2].split(
+            "## What is only modelled"
+        )
+        self.assertIn("real flock calls", ran)
+        self.assertNotIn("hook", ran)
+        self.assertIn("the built ARM library never ran", modelled)
         # The images lacked the debugger's pieces, so the result says they were added.
         for name in ("a6400_usb_debugd.elf", "usb_debug_launcher.so", "ld.so.preload"):
             self.assertRegex(text, rf"added .*{name}")
@@ -206,16 +229,17 @@ class RehearsalTests(unittest.TestCase):
             (self.run_dir() / "installer/backup/backup-receipt.json").is_file()
         )
 
-    def test_debugger_pieces_already_in_the_images_are_kept_byte_for_byte(self) -> None:
+    def test_debugger_files_already_in_the_images_are_kept_byte_for_byte(self) -> None:
         self.parts.debugger_files = True
         self.parts.preload = b"\n/setting/usb_debug_launcher.so\n\n"
         rc, text = self.rehearse()
         self.assertEqual(rc, 0, text)
         self.assertNotRegex(text, r"added .*usb_debug")
         camera = self.run_dir() / "camera"
+        # An uninstall leaves the debugger's line alone; the blank lines stay in the backup.
+        self.assertEqual((camera / "etc/ld.so.preload").read_bytes(), DEBUGGER_LINE)
         self.assertEqual(
-            (camera / "etc/ld.so.preload").read_bytes(),
-            b"\n/setting/usb_debug_launcher.so\n\n",
+            (camera / "etc/ld.so.preload.stock_bak").read_bytes(), self.parts.preload
         )
         self.assertEqual(
             (camera / "setting/a6400_usb_debugd.elf").read_bytes(),
@@ -240,17 +264,6 @@ class RehearsalTests(unittest.TestCase):
         rc, text = self.rehearse()
         self.assert_failed_at(rc, text, "log-rotation", "8192")
 
-    def rehearse_broken(self, patch: str) -> tuple[int, str]:
-        """Rehearse with an installer that runs ``patch`` on its own module ``m`` before ``main()``."""
-        code = (
-            "from tools.research import a6400_sd_boot_install as m\n"
-            f"{patch}\nraise SystemExit(m.main())\n"
-        )
-        with mock.patch.object(
-            rehearsal, "INSTALLER_COMMAND", (sys.executable, "-c", code)
-        ):
-            return self.rehearse()
-
     def test_a_broken_refusal_or_repair_of_a_damaged_preload_fails(self) -> None:
         refusal = (
             "real = m.run_uninstall\n"
@@ -258,9 +271,12 @@ class RehearsalTests(unittest.TestCase):
             "    try:\n"
             "        return real(session, nonce=nonce, uploads=uploads)\n"
             "    except m.Refused as exc:\n"
-            "        {}\n"
+            "        if 'repair-preload' in str(exc): {}\n"
+            "        raise\n"
             "m.run_uninstall = run"
         )
+        # A run that did nothing cannot pass the closing exec, so these leave that out too.
+        no_close = "    m.close_run = lambda *a: None\n"
         worker = (
             "real = m.build_worker_script\n"
             "def build(**kw):\n"
@@ -299,12 +315,26 @@ class RehearsalTests(unittest.TestCase):
             ),
             (
                 "the refusal takes the lock",
-                refusal.format("session.exec(m.stage_command(nonce)); raise"),
+                refusal.format("session.exec(m.stage_command(nonce, None, 64))"),
                 "the refused uninstall used ['exec'",
             ),
             (
+                "uninstall takes a near copy of the hook's line",
+                (
+                    "real = m.preload_install_problems\n"
+                    "m.preload_install_problems = lambda data: "
+                    "[p for p in real(data) if 'other entries' not in p]"
+                ),
+                "near-copy preload: uninstall exited 0, not 2 with",
+            ),
+            (
                 "repair reports success and does nothing",
-                "m.run_repair_preload = lambda *a, **kw: {'status': 'preload_repaired'}",
+                (
+                    "def run(*a, **kw):\n"
+                    f"{no_close}"
+                    "    return {'status': 'preload_repaired'}\n"
+                    "m.run_repair_preload = run"
+                ),
                 "empty preload: repair-preload left b",
             ),
             (
@@ -325,9 +355,10 @@ class RehearsalTests(unittest.TestCase):
                 (
                     "real = m.run_repair_preload\n"
                     "def run(session, **kw):\n"
-                    "    if session.read_or_none(m.PRELOAD_PATH, 'look') is None:\n"
-                    "        return {'status': 'preload_repaired'}\n"
-                    "    return real(session, **kw)\n"
+                    "    if session.read_or_none(m.PRELOAD_PATH, 'look') is not None:\n"
+                    "        return real(session, **kw)\n"
+                    f"{no_close}"
+                    "    return {'status': 'preload_repaired'}\n"
                     "m.run_repair_preload = run"
                 ),
                 "missing preload: repair-preload left None",
@@ -338,8 +369,11 @@ class RehearsalTests(unittest.TestCase):
                     "real = m.run_uninstall\n"
                     "def run(session, **kw):\n"
                     "    data = session.read_or_none(m.PRELOAD_PATH, 'look')\n"
-                    "    if m.preload_debugger_problems(data):\n"
+                    "    hook = session.read_or_none(m.COMPANION_DESTS['hook'], 'look-hook', 1)\n"
+                    "    after_repair = data == b'/setting/usb_debug_launcher.so\\n' and hook\n"
+                    "    if not after_repair:\n"
                     "        return real(session, **kw)\n"
+                    f"{no_close}"
                     "    return {'status': 'uninstalled'}\n"
                     "m.run_uninstall = run"
                 ),
@@ -364,20 +398,16 @@ class RehearsalTests(unittest.TestCase):
             with self.subTest(installer=name):
                 shutil.rmtree(self.out)
                 self.out.mkdir()
-                rc, text = self.rehearse_broken(patch)
+                # The steps with a held worker come first, take long and are not what is broken here.
+                with mock.patch.multiple(
+                    rehearsal.Rehearsal,
+                    killed_shell=lambda _: [],
+                    killed_before_sync=lambda _: [],
+                    late_worker=lambda _: [],
+                ):
+                    rc, text = self.rehearse(patch)
                 self.assert_failed_at(rc, text, "damaged-preload", why)
                 self.assertRegex(text, r"\| uninstall +\| NOT RUN +\|")
-
-    def test_an_installer_that_keeps_its_lock_fails(self) -> None:
-        patch = (
-            "real = m.build_worker_script\n"
-            "m.build_worker_script = lambda **kw: real(**kw).replace("
-            "b'    [ -n \"$claimed\" ] && holds_lock || return 0\\n', b'    return 0\\n')"
-        )
-        with mock.patch.object(rehearsal, "UNLOCK_SECS", 1.0):
-            rc, text = self.rehearse_broken(patch)
-        # The first install that ends normally is the one after the dead run.
-        self.assert_failed_at(rc, text, "dead-run-lock", "a6400_sdboot.lock")
 
     def assert_no_worker_left(self) -> None:
         """No live process has a variable that points into this test's folder, as every worker's do."""
@@ -390,195 +420,164 @@ class RehearsalTests(unittest.TestCase):
                     left.append((entry / "cmdline").read_bytes())
         self.assertEqual(left, [])
 
-    def test_a_broken_lock_or_clear_lock_fails_and_leaves_no_worker(self) -> None:
+    def test_an_installer_that_mishandles_a_killed_or_late_worker_fails(self) -> None:
+        # Each edits one line of the install worker.
         worker = (
             "real = m.build_worker_script\n"
             "def build(**kw):\n"
             "    data = real(**kw)\n"
+            "    if kw['mode'] != 'install': return data\n"
             "    assert data.count({0}) == 1\n"
             "    return data.replace({0}, {1})\n"
             "m.build_worker_script = build"
         )
-        evidence = (
-            "real = m.worker_end_evidence\n"
-            "def judge(session, nonce):\n"
-            "    try:\n"
-            "        found = real(session, nonce)\n"
-            "    except m.Refused as exc:\n"
-            "        {}\n"
-            "    {}\n"
-            "m.worker_end_evidence = judge"
+        marker_first = "b'\\npublish_marker\\ninstall_one \"$stage_hook\"'"
+        not_open = "b'|| stop \"run_not_open\"'"
+        unsaid = (
+            "m.print = lambda *a, **kw: print("
+            "*(str(x).replace('{}', '') for x in a), **kw)"
         )
-        refusal = (
-            "real = m.lock_refusal\n"
-            "def why(session):\n"
-            "    text = real(session)\n"
-            "    holder = m.lock_holder(session)\n"
-            "    {}\n"
-            "    return text\n"
-            "m.lock_refusal = why"
-        )
-        unlock = "session.exec(m.unlock_command({}, claimed=True))"
-        for name, patch, why in (
+        for step, name, patch, why in (
             (
+                "killed-shell",
                 "the worker never reaches the rename",
-                worker.format(
-                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
-                    "b'\\nfail broken\\n'",
-                ),
-                "before its worker came to the preload rename",
+                worker.format(marker_first, "b'\\nfail broken\\n'"),
+                "before its worker came to the point where it is held",
             ),
             (
+                "killed-shell",
                 "an interrupted install reports a plain failure",
                 "m.RC_UNKNOWN = 3",
-                "the stopped install exited 3 and named",
+                "the install exited 3, not 4",
             ),
             (
-                "an interrupted install names no nonce",
-                (
-                    "m.print = lambda *a, **kw: print("
-                    "*(str(x).replace('--lock-nonce', '') for x in a), **kw)"
-                ),
-                "the stopped install exited 4 and named []",
+                "killed-shell",
+                "an interrupted install does not name the recovery",
+                unsaid.format("until it exits 0"),
+                "the install exited 4, not 4 with",
             ),
             (
+                "killed-shell",
                 "the worker leaves out the marker",
-                worker.format(
-                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
-                    "b'\\ncheck_preload_inputs\\n'",
-                ),
+                worker.format(marker_first, "b'\\ninstall_one \"$stage_hook\"'"),
                 "/setting differs in",
             ),
             (
-                "clear-lock takes a live worker for an ended one",
-                evidence.format("return 'worker_ended (guess)', True", "return found"),
-                "clear-lock exited 0 while worker",
-            ),
-            (
-                "clear-lock refuses without the PID",
-                evidence.format("raise m.Refused('wait')", "return found"),
-                "clear-lock exited 2 while worker",
-            ),
-            (
-                "clear-lock takes the lock, then refuses",
-                evidence.format(f"{unlock.format('nonce')}; raise", "return found"),
-                "the refused clear-lock changed the dead run's lock",
-            ),
-            (
-                "the refused clear-lock runs an exec",
-                evidence.format(
-                    "session.exec(m.stage_command(nonce)); raise", "return found"
+                "killed-shell",
+                "the worker's mv does not hold the lock",
+                worker.format(
+                    "b'\\nrun_bb() { '",
+                    'b\'\\nrun_bb() { if [ "$1" = mv ]; then "$@" 9>&-; return; fi; \'',
                 ),
-                "the refused clear-lock used ['exec']",
+                "a second run (uninstall) exited 0 while a child",
             ),
             (
-                "an install takes over a dead run's lock by itself",
+                "killed-shell",
+                "the refusal does not say that nothing can force the lock",
+                unsaid.format("nothing can force the lock"),
+                "a second run (uninstall) exited 2 while a child",
+            ),
+            (
+                "killed-shell",
+                "the refused run tries twice",
                 (
                     "real = m._stage_and_launch\n"
-                    "def stage(session, nonce, uploads):\n"
-                    "    holder = m.lock_holder(session)\n"
-                    f"    if holder: {unlock.format('holder')}\n"
-                    "    return real(session, nonce, uploads)\n"
+                    "def stage(session, nonce, *rest):\n"
+                    "    try:\n"
+                    "        real(session, nonce, *rest)\n"
+                    "    except m.Refused:\n"
+                    "        session.exec(m.stage_command(nonce, None, 64))\n"
+                    "        raise\n"
                     "m._stage_and_launch = stage"
                 ),
-                "an install against the dead run's lock exited 0",
+                "the refused uninstall used ['exec', 'exec']",
             ),
             (
-                "the refused install does not name the holder",
-                refusal.format("text = 'the installer lock is taken'"),
-                "an install against the dead run's lock exited 2, not 2 with nonce",
+                "killed-shell",
+                "a run does not close its run file",
+                "m.close_run = lambda *a: None",
+                "the run file holds 'used",
             ),
             (
-                "the refused install removes the lock",
-                refusal.format(unlock.format("holder")),
-                "the refused install changed the dead run's lock",
-            ),
-            (
-                "the refused install tries twice",
-                refusal.format("session.exec(m.stage_command(holder))"),
-                "the refused install used ['exec', 'exec']",
-            ),
-            (
-                "clear-lock never takes a worker for ended",
-                evidence.format("raise", "raise m.Refused('still runs')"),
-                "clear-lock after the worker died exited 2",
-            ),
-            (
-                "clear-lock says the worker never started",
-                evidence.format("raise", "return 'worker_never_started', True"),
-                "clear-lock after the worker died exited 0, or did not report",
-            ),
-            (
-                "clear-lock reports a receipt that is not there",
-                "m.terminal_receipt = lambda session, nonce: 'INSTALLED'",
-                "clear-lock after the worker died exited 0, or did not report",
-            ),
-            (
-                "clear-lock claims success and does nothing",
+                "killed-before-sync",
+                "files that match are taken for a finished run",
                 (
-                    "real = m.CameraSession.exec\n"
-                    "def run(self, command):\n"
-                    "    if m.UNLOCK_TAG not in command: return real(self, command)\n"
-                    "    nonce = m.lock_holder(self)\n"
-                    "    return m.argparse.Namespace("
-                    "status=0, output=f'{m.UNLOCK_TAG}:{nonce}:OK')\n"
-                    "m.CameraSession.exec = run"
+                    "real = m.wait_for_done\n"
+                    "def wait(*a):\n"
+                    "    try:\n"
+                    "        real(*a)\n"
+                    "    except m.StateUnknown:\n"
+                    "        m.close_run = lambda *a: None\n"
+                    "m.wait_for_done = wait"
                 ),
-                "the installer left ['a6400_sdboot.lock'] in /tmp_bt",
+                "the install exited 0, not 4",
             ),
             (
-                "the next install trips over the dead run's file",
-                worker.format(
-                    "b'\\ncheck_preload_inputs\\npublish_marker\\n'",
-                    (
-                        'b\'\\nfor f in "$ETC_ROOT"/*.sdboot_*; do'
-                        ' [ -e "$f" ] && fail earlier_file; done'
-                        "\\ncheck_preload_inputs\\npublish_marker\\n'"
-                    ),
-                ),
-                "install exited 3",
+                "late-worker",
+                "a worker goes on without its authorization",
+                worker.format(not_open, "b'|| : >\"$ETC_ROOT/late\"'"),
+                "the late worker changed ['etc/late'",
+            ),
+            (
+                "late-worker",
+                "the late worker stops for a reason nobody can tell",
+                worker.format(not_open, "b'|| exit 1'"),
+                "the late worker said ''",
             ),
         ):
-            with (
-                self.subTest(installer=name),
-                mock.patch.object(rehearsal, "UNLOCK_SECS", 2.0),
-            ):
+            with self.subTest(installer=name):
                 shutil.rmtree(self.out)
                 self.out.mkdir()
-                rc, text = self.rehearse_broken(patch)
-                self.assert_failed_at(rc, text, "dead-run-lock", why)
+                rc, text = self.rehearse(patch)
+                self.assert_failed_at(rc, text, step, why)
                 self.assertRegex(text, r"\| inert-install +\| NOT RUN +\|")
                 self.assert_no_worker_left()
 
-    def test_a_stopped_worker_does_not_outlive_the_rehearsal(self) -> None:
+    def test_a_held_worker_does_not_outlive_the_rehearsal(self) -> None:
         """Not even a killed rehearsal, whose own clean-up never runs, leaves one behind."""
-        camera = self.out / "camera"
-        camera.mkdir()
-        owner = subprocess.Popen(["sleep", "600"])
-        self.addCleanup(owner.wait)
-        self.addCleanup(owner.kill)
-        rehearsal.arm_worker_stop(camera, owner.pid)
-        (camera / "from").write_text("x", encoding="ascii")
-        env = dict([rehearsal.lock_environment(camera)])
-        env["PATH"] = f"{camera / rehearsal.STOP_DIR}:{rehearsal.SAFE_PATH}"
-        worker = subprocess.Popen(
-            ["sh", "-c", "mv from other && mv other to/etc/ld.so.preload; echo on"],
-            cwd=camera,
-            env=env,
-            stdout=subprocess.PIPE,
-        )
-        self.addCleanup(worker.communicate)
-        self.addCleanup(worker.kill)
-        _, status = os.waitpid(worker.pid, os.WUNTRACED)
-        self.assertTrue(os.WIFSTOPPED(status), status)
-        # Any other mv went through to the host's, and the stopped worker can be found.
-        self.assertTrue((camera / "other").is_file())
-        self.assertIn(worker.pid, rehearsal.exec_processes(camera))
-        self.assertEqual(rehearsal.exec_processes(self.out / "cam"), [])
-        owner.kill()
-        owner.wait()
-        out, _ = worker.communicate(timeout=30)
-        self.assertEqual((worker.returncode, out), (-signal.SIGKILL, b""))
+        for number, stand_in in enumerate(
+            (rehearsal.MV_WAITS_BEFORE, rehearsal.MV_WAITS_AFTER)
+        ):
+            with self.subTest(number):
+                camera = self.out / f"camera-{number}"
+                (camera / "to/etc").mkdir(parents=True)
+                owner = subprocess.Popen(["sleep", "600"])
+                self.addCleanup(owner.wait)
+                self.addCleanup(owner.kill)
+                rehearsal.hold_worker(camera, stand_in, owner.pid)
+                (camera / "from").write_text("x", encoding="ascii")
+                env = dict([rehearsal.worker_mark(camera)])
+                env["PATH"] = f"{camera / rehearsal.HOLD_DIR}:{rehearsal.SAFE_PATH}"
+                worker = subprocess.Popen(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "mv from other && mv other to/etc/ld.so.preload || echo stopped",
+                    ],
+                    cwd=camera,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                )
+                self.addCleanup(worker.communicate)
+                self.addCleanup(worker.kill)
+                held = camera / rehearsal.HOLD_DIR / "held"
+                deadline = time.monotonic() + 30
+                while not held.exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                # Any other mv went through to the host's, and the worker's shell is the one named.
+                self.assertEqual(int(held.read_text(encoding="ascii")), worker.pid)
+                self.assertIn(worker.pid, rehearsal.exec_processes(camera))
+                self.assertEqual(rehearsal.exec_processes(self.out / "cam"), [])
+                renamed = (camera / "to/etc/ld.so.preload").exists()
+                self.assertEqual(
+                    (renamed, (camera / "other").exists()), (number == 1, number == 0)
+                )
+                owner.kill()
+                owner.wait()
+                out, _ = worker.communicate(timeout=30)
+                self.assertEqual(out, b"stopped\n")
+                self.assertEqual(rehearsal.exec_processes(camera), [])
 
     def test_a_standalone_hook_is_refused_before_anything_runs(self) -> None:
         self.parts.hook = JOINT_HOOK + b"/usr/bin/im.elf\0"
@@ -656,25 +655,64 @@ class RehearsalTests(unittest.TestCase):
     ) -> None:
         camera = self.out / "camera"
         (camera / "tmp_bt").mkdir(parents=True)
+        (camera / "setting").mkdir()
+        mounts = camera / rehearsal.MOUNTS
         nonce, other = "a" * 32, "b" * 32
-        lock = camera / "tmp_bt/a6400_sdboot.lock"
-        rc, text = self.fake_exec(camera, installer.stage_command(nonce))
-        self.assertEqual((rc, text), (0, f"{installer.STAGE_TAG}:{nonce}:OK\n"))
-        self.assertEqual((lock / "nonce").read_text(encoding="ascii"), nonce + "\n")
-        # A second run gets the lock's refusal, not a stage folder.
-        _, text = self.fake_exec(camera, installer.stage_command(other))
-        self.assertTrue(text.endswith(installer.LOCKED_TAG + "\n"), text)
-        self.assertFalse((camera / f"tmp/jiritsu/sdboot_{other}_stage").exists())
-        unlock = installer.unlock_command(nonce, claimed=False)
-        for unknown in (f"rm -rf {installer.LOCK_PATH}", f"{unlock} ; echo {nonce}"):
+        run_file = camera / installer.RUN_PATH.lstrip("/")
+        folder = camera / installer.stage_paths(nonce)["dir"].lstrip("/")
+        stage = installer.stage_command(nonce, None, 64)
+        # Without the RAM disk in the mount table nothing is made, the lock file included.
+        mounts.write_text("/dev/nflasha2 /setting vfat rw 0 0\n", encoding="ascii")
+        for command, answer in (
+            (stage, installer.NO_RAM_TAG),
+            (rehearsal.MARKER_REMOVE_COMMAND, "NO_TMP_BT"),
+        ):
+            self.assertEqual(self.fake_exec(camera, command), (1, f"{answer}\n"))
+        self.assertEqual(list((camera / "tmp_bt").iterdir()), [])
+        mounts.write_text(rehearsal.MOUNT_TABLE, encoding="ascii")
+
+        self.assertEqual(
+            self.fake_exec(camera, stage), (0, f"{installer.STAGE_TAG}:{nonce}:OK\n")
+        )
+        opened = run_file.read_bytes()
+        self.assertEqual(opened, f"open {nonce}\n".encode("ascii"))
+        # The run file moved on after the other run read it; then another process holds the lock.
+        marker = camera / "setting/disable_sd_boot"
+        marker.touch()
+        lock = str(camera / installer.LOCK_PATH.lstrip("/"))
+        stale = installer.stage_command(other, b"closed\n", 4096)
+        fresh = installer.stage_command(other, opened, 64)
+        self.assertEqual(self.fake_exec(camera, stale), (1, f"{installer.MOVED_TAG}\n"))
+        with open(lock, "ab") as handle:
+            subprocess.run(["flock", "-n", "0"], stdin=handle, check=True)
+            for command, answer in (
+                (fresh, installer.LOCKED_TAG),
+                (installer.close_command(nonce, "INSTALLED"), installer.LOCKED_TAG),
+                *((line, "LOCK_HELD") for line in rehearsal.RUNBOOK_COMMANDS),
+            ):
+                self.assertEqual(self.fake_exec(camera, command), (1, f"{answer}\n"))
+        for unknown in (
+            f"rm -rf {installer.RUN_ROOT}",
+            f"{fresh} ; echo {nonce}",
+            fresh.replace("count=64", "count=64x"),
+            installer.close_command(nonce, "CLOSED"),
+            installer.launch_command("/setting/worker.sh", nonce),
+            installer.locked_command(f"echo closed {nonce} > {installer.RUN_PATH}"),
+        ):
             with self.subTest(command=unknown):
                 rc, text = self.fake_exec(camera, unknown)
                 self.assertEqual(rc, 1)
                 self.assertIn("refuses exec", text)
-                self.assertTrue((lock / "nonce").is_file())
-        rc, text = self.fake_exec(camera, unlock)
-        self.assertEqual((rc, text), (0, f"{installer.UNLOCK_TAG}:{nonce}:OK\n"))
-        self.assertEqual(list((camera / "tmp_bt").iterdir()), [])
+        self.assertEqual(run_file.read_bytes(), opened)
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(marker.exists())
+        # The lock is free again.
+        self.assertEqual(
+            self.fake_exec(camera, rehearsal.MARKER_REMOVE_COMMAND),
+            (0, "MARKER_REMOVED\n"),
+        )
+        self.assertFalse(marker.exists())
+        self.assertEqual(run_file.read_bytes(), b"manual marker\n")
 
     def test_the_hook_model_launches_only_when_the_marker_lookup_gives_enoent(
         self,
