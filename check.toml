@@ -2,7 +2,12 @@
 # #65 (tracked in markwhat1/a6400-wifi). Upstream has no check.toml; this file
 # and scripts/spec65_*.sh are fork-only.
 #
-# Baseline: PENDING (ticket #66 records the measured full run here).
+# Baseline, measured 2026-12-14 on cad-doctor (ticket #66) at 04510e448, which
+# is 475d1fb33 plus this config, its wrappers and one layout-allowlist line:
+# check.py full PASS in 1025 s wall. pytest over tests/: 5777 passed, 1665
+# skipped, 60 deselected (the 60 IDs that fail at base) in 464 s; [run]
+# mlv2 (build, ALL GUARD CASES PASSED, ALL SCENARIOS PASSED) and wifisync-host
+# (checks=528 failures=0) passed. Measured serially, with the ARM toolchain on PATH.
 #
 # Workers run `check.py quick --base spec/65-autostart`; the coordinator runs
 # `check.py full`, which is spec65_check_full.sh (structural checks and pytest
@@ -23,9 +28,14 @@ ruff = "uv tool run ruff check"
 # .py file would fail it. This prints the files and passes; `ruff` above still
 # fails on new lint findings.
 ruff_format = "echo ruff format not run on this fork, upstream is not ruff-formatted:"
-# Provisional cap (the serial run of ticket #66 before the cc fix skipped 1680);
-# ticket #66 sets it to the measured full run's count.
-max_skips = 1680
+# Skip cap: the measured full run above skipped 1665, all for inputs or tools
+# this checkout does not have: 1232 need local firmware, dumps, extracted trees
+# or private captures; 193 need a QEMU build or real-QEMU receipts; 170 need
+# numpy (not in the --with list); 70 other (Windows-only, unbuilt native
+# tools, angr, pyusb, an emulators checkout). 17 of them are in the
+# tests/test_wifisync_*.py modules (firmware folders, e2fsprogs). Raising the
+# cap is a baseline bump: say what skips and why here.
+max_skips = 1665
 
 # check.py resolves each target with Path.glob, so a listed test file that does
 # not exist yet is picked up once it lands. A [map] entry turns check.py's

@@ -147,11 +147,18 @@ spec65_covered() {
     echo "$n"
 }
 
-# Fails, naming it, when a baseline ID no longer collects.
+# Fails, naming each, when a baseline ID no longer collects. It collects the
+# IDs' files, not the IDs: one ID pytest cannot find stops the whole collection.
 spec65_ids_exist() {
-    local out id missing=0
-    out=$(cd "$SPEC65_ROOT" && "${SPEC65_PY[@]}" -m pytest -q --collect-only -p no:cacheprovider \
-        "${SPEC65_BASELINE_DESELECT[@]}" 2>&1)
+    local out="" id file files=() missing=0
+    for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
+        file=${id%%::*}
+        [[ -f $SPEC65_ROOT/$file && " ${files[*]} " != *" $file "* ]] && files+=("$file")
+    done
+    if ((${#files[@]})); then
+        out=$(cd "$SPEC65_ROOT" && "${SPEC65_PY[@]}" -m pytest -q --collect-only -p no:cacheprovider \
+            "${files[@]}" 2>&1)
+    fi
     for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
         if ! grep -qxF "$id" <<<"$out"; then
             echo "spec65: FAIL: baseline ID no longer exists: $id"
