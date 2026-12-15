@@ -146,7 +146,11 @@ RAN = (
     ),
     "the kernel lock: real flock calls on one file per camera folder, held across real processes",
     "the runbook's marker and strike-reset commands, as this module holds them",
-    "the installed boot worker, mlv2_sd_boot.sh, in the test harness; each start below is one run of it",
+    (
+        "in all of those commands, the camera's folders, its mount table and /bin/busybox are replaced by this "
+        "PC's before they run"
+    ),
+    "the installed boot worker, mlv2_sd_boot.sh, in the test harness; each start in the table is one run of it",
     "the WiFiSync adapter source, compiled for this PC, and the built core in the Unicorn CPU emulator",
 )
 STAND_INS = (

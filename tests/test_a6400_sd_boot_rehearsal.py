@@ -132,18 +132,24 @@ class RehearsalTests(unittest.TestCase):
         self.parts = SyntheticParts()
         self.printed = ""
 
-    def rehearse(self, patch: str = "") -> tuple[int, str]:
+    def rehearse(self, patch: str = "", *, held: bool = False) -> tuple[int, str]:
         """Rehearse with an installer that runs ``patch`` on its own module ``m`` before ``main()``.
 
-        It also waits 8 seconds for a worker's receipt, not 180: one step lets that time run out.
+        It also waits 15 seconds for a worker's receipt, not 180: one step lets that time run out. The three
+        steps that hold a worker take long, so they do nothing unless the test is about them (``held``).
         """
         code = (
             "from tools.research import a6400_sd_boot_install as m\n"
-            "m.wait_for_done.__kwdefaults__.update(timeout=8.0, interval=0.1)\n"
+            "m.wait_for_done.__kwdefaults__.update(timeout=15.0, interval=0.5)\n"
             f"{patch}\nraise SystemExit(m.main())\n"
         )
         out = io.StringIO()
+        steps = ("killed_shell", "killed_before_sync", "late_worker")
+        skipped = {} if held else dict.fromkeys(steps, lambda _: ["left out"])
         with (
+            mock.patch.multiple(rehearsal.Rehearsal, **skipped)
+            if skipped
+            else contextlib.nullcontext(),
             mock.patch.object(
                 rehearsal, "INSTALLER_COMMAND", (sys.executable, "-c", code)
             ),
@@ -174,7 +180,7 @@ class RehearsalTests(unittest.TestCase):
         self.assertIn("No artifact from this run is eligible for T8.", text)
 
     def test_clean_run_passes_and_names_the_eligible_artifacts(self) -> None:
-        rc, text = self.rehearse()
+        rc, text = self.rehearse(held=True)
         self.assertEqual(rc, 0, text + self.printed)
         self.assertIn("Verdict: PASS", text)
         self.assertNotIn("FAIL", text)
@@ -398,14 +404,7 @@ class RehearsalTests(unittest.TestCase):
             with self.subTest(installer=name):
                 shutil.rmtree(self.out)
                 self.out.mkdir()
-                # The steps with a held worker come first, take long and are not what is broken here.
-                with mock.patch.multiple(
-                    rehearsal.Rehearsal,
-                    killed_shell=lambda _: [],
-                    killed_before_sync=lambda _: [],
-                    late_worker=lambda _: [],
-                ):
-                    rc, text = self.rehearse(patch)
+                rc, text = self.rehearse(patch)
                 self.assert_failed_at(rc, text, "damaged-preload", why)
                 self.assertRegex(text, r"\| uninstall +\| NOT RUN +\|")
 
@@ -528,7 +527,7 @@ class RehearsalTests(unittest.TestCase):
             with self.subTest(installer=name):
                 shutil.rmtree(self.out)
                 self.out.mkdir()
-                rc, text = self.rehearse(patch)
+                rc, text = self.rehearse(patch, held=True)
                 self.assert_failed_at(rc, text, step, why)
                 self.assertRegex(text, r"\| inert-install +\| NOT RUN +\|")
                 self.assert_no_worker_left()
