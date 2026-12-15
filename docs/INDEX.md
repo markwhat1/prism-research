@@ -58,7 +58,7 @@ For subject lookups (an address, symbol, device, or "is E0xxx still valid?") use
 | [External ILCE-6000 emulator receipt](evidence/external-a6000-emulator/README.md) | `sony-a6000` (CXD90014) machine, observations against the source build and boundaries; not an a6400 milestone |
 | [LIVE_CAMERA_EMULATOR_WORKFLOW.md](LIVE_CAMERA_EMULATOR_WORKFLOW.md) | Safe read-only live camera observation and emulator handoff workflow |
 | [NATIVE_USB_DEBUGGER.md](NATIVE_USB_DEBUGGER.md) | Native USB debugger protocol, per-body qualification and safety rules |
-| [MOD_LOADER_V2_DESIGN.md](MOD_LOADER_V2_DESIGN.md) | Mod Loader v2 guard, `ML2Q` v2 ASLR relocations, `core.bin`, and `SMOD v2` runtime specification |
+| [MOD_LOADER_V2_DESIGN.md](MOD_LOADER_V2_DESIGN.md) | Mod Loader v2 guard, `ML2Q` v2 ASLR relocations, `core.bin`, and `SMOD v2` runtime specification; SD boot, with the ILCE-6400 host rehearsal (`tools.research.a6400_sd_boot_rehearsal`) |
 | [MOD_MANAGER_GUI.md](MOD_MANAGER_GUI.md) | Desktop/Web Mod Manager GUI, 1-click USB / SD-Boot install flows, and ledger restore |
 | [ILCE7C_FAST_DEV.md](ILCE7C_FAST_DEV.md) | Fast build, flash, hot-reload, and hardware-test workflow for `ILCE-7C` FW 2.03 |
 | [ILCE-7C automated FilmSimulations verification (E0888)](evidence/0888-ilce-7c-203-automated-filmsims-verification.md) | Physical `ILCE-7C` FW 2.03 single-cable `PC Remote` lockstep (`focus-awbl`), touchless `PP Off <-> PP8` suite, fail-closed view hardening, and Stage 2 `.ARW` parity tooling ([plan](plans/film-sims-automated-testing-plan.md)) |

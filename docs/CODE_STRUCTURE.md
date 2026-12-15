@@ -429,6 +429,7 @@ any `/dev/mem` access).
 | `tools/mod_manager_gui.py` | Desktop GUI entry point (logic in `src/a6400/mod_manager/`). |
 | `tools/camera_debugger.py`, `camera_link.py`, `camera_shell.py`, `usb_*.py` | Camera connection, native USB/TCP debugger (`info`, `ps`, `read`, `exec`, `mem`, `push`, `dmesg`, `dump-ring`, `usb-state`, `recover`), and terminal entry points. |
 | `tools/research/install_mlv2.py`, `reload_mod.py`, `package_mlv2_sd.py`, `upgrade_usb_debugger.py` | RAM-only Mod Loader v2 install, hot-reload, SD-boot `MLV2.TAR` packager, and zero-Senser v1->v2 debugger upgrade. |
+| `tools/research/a6400_sd_boot_rehearsal.py` | Offline rehearsal of the ILCE-6400 FW 2.00 joint SD boot on copies of one camera's `/setting` and `/etc`: installer CLI, SD worker, strikes, log, uninstall; writes a dated PASS or FAIL result. Test: `tests/test_a6400_sd_boot_rehearsal.py`. |
 | `tools/toolchain.json` | Qualified local toolchain pins. |
 
 ---

@@ -352,6 +352,8 @@ Recovery after a strike stop is a supervised reset of `/setting/mlv2_sd_strikes`
 
 `tests/mlv2_sd_boot_harness.py` runs the real worker on the host in its `MLV2_SD_HOST` mode, with fake `/setting`, `/etc`, `/tmp_bt`, `/proc` and card device roots and stand-ins for BusyBox, the reader and the guard; `tests/test_mlv2_sd_boot_strikes.py` covers the counter, the clear, the log lines and rotation. Host mode refuses to start unless every `MLV2_SD_HOST_*` override is set, and the camera hook starts the worker with `PATH` alone in its environment.
 
+`python -m tools.research.a6400_sd_boot_rehearsal` rehearses the joint form end to end on the host before any camera test. It builds the package, extracts one camera's `/setting` and `/etc` images with `7z`, drives the installer's `--transport debugger` CLI through a fake debugger, runs the installed worker in that harness, and writes `result-<date>.md`. It needs a clean commit, and only a PASS names artifacts for the camera. Its result lists what was a stand-in: the ARM hook, reader and guard do not run there.
+
 ### Arrivederci trigger and backup boundary
 
 New offline disassembly receipts are under

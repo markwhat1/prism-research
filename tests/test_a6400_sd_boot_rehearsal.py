@@ -1,0 +1,266 @@
+"""The ILCE-6400 SD boot rehearsal script on small synthetic trees (spec #65 T6, markwhat1/a6400-wifi #71).
+
+Hermetic: no firmware image, no ARM build, no camera. The rehearsal's real inputs (git state, the
+joint build, the two flash images, the WiFiSync shim, the Unicorn core test) are replaced by
+synthetic parts; the installer CLI, its worker, the fake debugger prefix and the packaged SD worker
+are the real ones.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import shutil
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from project_paths import PROJECT_ROOT
+from tests.mlv2_sd_boot_harness import WORKER, make_card_tar
+from tools.research import a6400_sd_boot_rehearsal as rehearsal
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+NOW = dt.datetime(2026, 12, 15, 9, 30, 0, tzinfo=dt.UTC)
+RESULT = "result-2026-12-15.md"
+DEBUGGER_LINE = b"/setting/usb_debug_launcher.so\n"
+HOOK_LINE = b"/setting/mlv2_sd_boot_hook.so\n"
+JOINT_HOOK = b"\x7fELF/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/setting/mlv2_sd_boot.sh\0"
+WIFISYNC = (
+    struct.pack("<III32s", 0x444F4D53, 2, 0x2C, b"WiFiSync") + b"autostart_no_cfg\0"
+)
+NEED = ("sh", "sha1sum", "sha256sum", "cut", "tar")
+
+
+class SyntheticParts:
+    """Stand-ins for the rehearsal's real inputs; each attribute can be changed per test."""
+
+    def __init__(self) -> None:
+        self.dirty: tuple[str, ...] = ()
+        self.hook = JOINT_HOOK
+        self.worker = WORKER.read_text(encoding="ascii")
+        self.preload: bytes | None = None
+        self.debugger_files = False
+        self.extract_error: BaseException | None = None
+        self.shim_lines = [f"PASS {name}" for name in rehearsal.AUTOSTART_SHIM_CHECKS]
+        self.unicorn_lines = [
+            "Scenario 26: WiFiSync-shaped auto-on mod",
+            "  ok: auto_on logged once",
+            "  ok: ON callback received 1",
+            "  ok: Mods lists it ON with its submenu",
+            "ALL SCENARIOS PASSED",
+        ]
+
+    def source_state(self) -> rehearsal.SourceState:
+        return rehearsal.SourceState(COMMIT, "spec/65-autostart", self.dirty)
+
+    def build(self, dest: Path) -> None:
+        (dest / "companion").mkdir(parents=True)
+        (dest / "card").mkdir()
+        (dest / "build.json").write_text(
+            json.dumps({"shim": {"addr": "0x5662800"}}), encoding="utf-8"
+        )
+        tar = make_card_tar(
+            {
+                "guard": b"\x7fELFGUARD",
+                "mlv2.req": b"ML2QREQ",
+                "core.bin": b"MLCRCORE",
+                "MenuTouchFull.mod": b"SMODMTF",
+                "ModsTabIcon.rle": b"RLEICON",
+                "WiFiSync.mod": WIFISYNC,
+            }
+        )
+        (dest / "card" / "MLV2.TAR").write_bytes(tar)
+        header, body = self.worker.split("\n", 1)
+        digest = hashlib.sha1(tar).hexdigest()
+        (dest / "companion" / "mlv2_sd_boot.sh").write_text(
+            f"{header}\nset -- {digest}\n{body}", encoding="ascii"
+        )
+        (dest / "companion" / "mlv2_sd_boot_hook.so").write_bytes(self.hook)
+        (dest / "companion" / "mlv2_card_read.elf").write_bytes(b"\x7fELFREADER")
+
+    def extract(self, setting: Path, etc: Path) -> list[str]:
+        if self.extract_error is not None:
+            raise self.extract_error
+        (setting / "Backup.bin").write_bytes(b"BACKUP")
+        (setting / "updater").mkdir()
+        (setting / "updater" / "dat4").write_bytes(b"\0\0")
+        (etc / "toprc").write_bytes(b"TOPRC")
+        if self.debugger_files:
+            (setting / "a6400_usb_debugd.elf").write_bytes(b"\x7fELF real daemon")
+            (setting / "usb_debug_launcher.so").write_bytes(b"\x7fELF real launcher")
+        if self.preload is not None:
+            (etc / "ld.so.preload").write_bytes(self.preload)
+        return ["synthetic trees"]
+
+    def shim(self, work: Path) -> tuple[int, list[str]]:
+        del work
+        summary = f"checks={len(self.shim_lines)} failures=0"
+        return 0, [*self.shim_lines, summary]
+
+    def unicorn(self, build: Path, work: Path) -> tuple[int, list[str]]:
+        del build, work
+        return 0, self.unicorn_lines
+
+
+@unittest.skipUnless(
+    os.name != "nt" and all(shutil.which(tool) for tool in NEED),
+    "needs a POSIX sh and coreutils",
+)
+class RehearsalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Not under the system temp dir: the rehearsal refuses /tmp.
+        base = PROJECT_ROOT / "artifacts" / "tests"
+        base.mkdir(parents=True, exist_ok=True)
+        self.out = Path(
+            self.enterContext(
+                tempfile.TemporaryDirectory(prefix="sd-rehearsal-", dir=base)
+            )
+        )
+        self.parts = SyntheticParts()
+        self.printed = ""
+
+    def rehearse(self) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = rehearsal.main(
+                ["--out", str(self.out)], parts=self.parts, now=lambda: NOW
+            )
+        self.printed = out.getvalue()
+        return rc, self.result()
+
+    def result(self) -> str:
+        return (self.out / RESULT).read_text(encoding="utf-8")
+
+    def run_dir(self) -> Path:
+        (run,) = [
+            p for p in self.out.iterdir() if p.is_dir() and p.name != "superseded"
+        ]
+        return run
+
+    def assert_failed_at(self, rc: int, text: str, step: str, why: str) -> None:
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Verdict: FAIL", text)
+        self.assertNotIn("Verdict: PASS", text)
+        self.assertRegex(text, rf"\| {step} +\| FAIL +\|")
+        self.assertIn(why, text)
+        self.assertIn("No artifact from this run is eligible for T8.", text)
+
+    def test_clean_run_passes_and_names_the_eligible_artifacts(self) -> None:
+        rc, text = self.rehearse()
+        self.assertEqual(rc, 0, text + self.printed)
+        self.assertIn("Verdict: PASS", text)
+        self.assertNotIn("FAIL", text)
+        self.assertNotIn("NOT RUN", text)
+        self.assertIn(COMMIT, text)
+        build = self.run_dir() / "build"
+        for path in (
+            build / "card" / "MLV2.TAR",
+            build / "companion" / "mlv2_sd_boot_hook.so",
+            build / "companion" / "mlv2_sd_boot.sh",
+            build / "companion" / "mlv2_card_read.elf",
+        ):
+            self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), text)
+        # Preload bytes: the debugger's line before and after, the hook's line added between.
+        self.assertIn(f"before the install: `{DEBUGGER_LINE!r}`", text)
+        self.assertIn(f"after the install: `{DEBUGGER_LINE + HOOK_LINE!r}`", text)
+        self.assertIn(f"after the uninstall: `{DEBUGGER_LINE!r}`", text)
+        self.assertEqual(
+            (self.run_dir() / "camera/etc/ld.so.preload").read_bytes(), DEBUGGER_LINE
+        )
+        # The images lacked the debugger's pieces, so the result says they were added.
+        for name in ("a6400_usb_debugd.elf", "usb_debug_launcher.so", "ld.so.preload"):
+            self.assertRegex(text, rf"added .*{name}")
+        # The installer's own files moved out of the checkout into the run folder.
+        self.assertTrue(
+            (self.run_dir() / "installer/backup/backup-receipt.json").is_file()
+        )
+
+    def test_debugger_pieces_already_in_the_images_are_kept_byte_for_byte(self) -> None:
+        self.parts.debugger_files = True
+        self.parts.preload = b"\n/setting/usb_debug_launcher.so\n\n"
+        rc, text = self.rehearse()
+        self.assertEqual(rc, 0, text)
+        self.assertNotRegex(text, r"added .*usb_debug")
+        camera = self.run_dir() / "camera"
+        self.assertEqual(
+            (camera / "etc/ld.so.preload").read_bytes(),
+            b"\n/setting/usb_debug_launcher.so\n\n",
+        )
+        self.assertEqual(
+            (camera / "setting/a6400_usb_debugd.elf").read_bytes(),
+            b"\x7fELF real daemon",
+        )
+
+    def test_a_worker_that_ignores_two_strikes_fails_and_stops_the_run(self) -> None:
+        self.parts.worker = self.parts.worker.replace("-ge 2 ]", "-ge 9 ]")
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "two-strikes", "MLV2_SD_STRIKE_STOP")
+        self.assertRegex(text, r"\| uninstall +\| NOT RUN +\|")
+
+    def test_a_worker_that_never_clears_strikes_fails(self) -> None:
+        self.parts.worker = self.parts.worker.replace(
+            "if write_strikes 0; then", "if false; then"
+        )
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "strike-clear", "strike file")
+
+    def test_a_worker_that_never_rotates_the_log_fails(self) -> None:
+        self.parts.worker = self.parts.worker.replace("-gt 8192", "-gt 99999")
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "log-rotation", "8192")
+
+    def test_a_standalone_hook_is_refused_before_anything_runs(self) -> None:
+        self.parts.hook = JOINT_HOOK + b"/usr/bin/im.elf\0"
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "joint-package", "/usr/bin/im.elf")
+        self.assertRegex(text, r"\| backup-etc +\| NOT RUN +\|")
+
+    def test_a_failed_shim_check_fails_the_run(self) -> None:
+        self.parts.shim_lines[0] = self.parts.shim_lines[0].replace("PASS", "FAIL")
+        rc, text = self.rehearse()
+        self.assert_failed_at(
+            rc, text, "wifisync-shim", "sd_autostart_cfg_missing_refused"
+        )
+
+    def test_a_missing_unicorn_scenario_fails_the_run(self) -> None:
+        self.parts.unicorn_lines = ["ALL SCENARIOS PASSED"]
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "unicorn-auto-on", "Scenario 26")
+
+    def test_uncommitted_changes_fail_the_run(self) -> None:
+        self.parts.dirty = (" M tools/native_camera/mlv2/sd_boot_ilce6400.sh",)
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "source", "sd_boot_ilce6400.sh")
+
+    def test_a_crash_writes_a_dated_fail_and_retires_an_older_pass(self) -> None:
+        old = self.out / "result-2026-12-01.md"
+        old.write_text("# old\n\nVerdict: PASS\n", encoding="utf-8")
+        self.parts.extract_error = OSError("no such image")
+        rc, text = self.rehearse()
+        self.assert_failed_at(rc, text, "trees", "no such image")
+        self.assertEqual([p.name for p in self.out.glob("result-*.md")], [RESULT])
+        (kept,) = (self.out / "superseded").iterdir()
+        self.assertTrue(kept.read_text(encoding="utf-8").startswith("SUPERSEDED"))
+
+    def test_an_interrupted_run_leaves_a_fail_not_the_earlier_pass(self) -> None:
+        (self.out / RESULT).write_text("Verdict: PASS\n", encoding="utf-8")
+        self.parts.extract_error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.rehearse()
+        self.assertIn("Verdict: FAIL", self.result())
+        self.assertNotIn("Verdict: PASS", self.result())
+
+    def test_out_under_tmp_or_tracked_folders_is_refused(self) -> None:
+        for bad in ("/tmp/rehearsal", str(PROJECT_ROOT / "docs" / "rehearsal")):
+            with self.subTest(out=bad), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rehearsal.main(["--out", bad], parts=self.parts), 2)
+                self.assertFalse(Path(bad).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
