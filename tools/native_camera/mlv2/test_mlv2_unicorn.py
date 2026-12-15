@@ -1152,4 +1152,33 @@ check(any(l.startswith("action_close ") for l in c_aa.log) and
       c_aa.events == [("ctor", ev_alloc, 0x15010102, 4, 1), ("push", ev_mgr_obj, ev_alloc, 1)],
       f"pressing active AUTO_ON|ACTION runs on(1) and posts KEY_MENU_EVENT ({c_aa.log}, {c_aa.events})")
 
+# Scenario 26: the SD package's WiFiSync (spec #65): the Mod Manager flags RELOC | SUBMENU (0x24) plus
+# SMOD_V2_FLAG_AUTO_ON, with valid RLC1 and SMNU trailers, in the SD worker's /tmp_bt/mods. A stub, not
+# the real WiFiSync.mod: its ON entry stores its argument in a code word, so the scenario sees on(1).
+print("Scenario 26: WiFiSync-shaped auto-on mod (RELOC|AUTO_ON|SUBMENU) gets on(1) at the first open_menu")
+WS_ARG = 8                                          # code offset of the word the ON entry writes
+ws_code = struct.pack("<4HII", 0xA101,              # add  r1, pc, #4   (r1 = code + WS_ARG)
+                      0x6008,                       # str  r0, [r1]
+                      0x4770,                       # bx   lr
+                      0xBF00,                       # nop
+                      0xA5A5A5A5,                   # WS_ARG: ON argument lands here
+                      0x07144100)                   # a libmpr.so reference address (relocated)
+ws_hdr = struct.pack("<III32s6I", 0x444F4D53, 2, 0x2C, b"WiFiSync".ljust(32, b"\0"),
+                     len(ws_code), fnv1a_32(ws_code), 16, 1, 1, 0)
+ws_rlc = struct.pack("<IHHII24sI", 0x31434C52, 1, 1, 0x07144000, 0x07D60000, b"libmpr.so", 12)
+ws_rlc += struct.pack("<I", fnv1a_32(ws_rlc))
+ws_smnu = struct.pack("<IBBHI", 0x554E4D53, 3, 4, 0, 5)  # 3 items at bss+4; cfg entry is the bx lr
+ws_smnu += pack_smnu_item(["Low-Power Wi-Fi", "Deep Sleep (BLE)"], 0, 0, "Standby Mode")
+ws_smnu += pack_smnu_item(["80 MHz", "40 MHz", "20 MHz"], 0, 0, "AP Width")
+ws_smnu += pack_smnu_item(["Ch 36", "Ch 40", "Ch 44", "Ch 48"], 0, 0, "AP Channel")
+ws_smnu += struct.pack("<I", fnv1a_32(ws_smnu))
+c_ws = Camera({"/tmp_bt/mlv2/core.bin": core_bin, "/tmp_bt/mlv2/sd-managed": b"",
+               "/tmp_bt/mods/WiFiSync.mod": ws_hdr + ws_code + ws_rlc + ws_smnu,
+               "/proc/self/maps": b"07144000-07d32000 r-xp 00000000 fc:0f 22451      /usr/lib/libmpr.so\n"})
+texts = c_ws.open_menu()
+ws_auto = [int(l.split()[1], 16) for l in c_ws.log if l.startswith("auto_on ")]
+check(len(ws_auto) == 1 and ws_auto[0] != 0, f"auto_on logged once with a nonzero load address ({c_ws.log})")
+check(c_ws.u32(ws_auto[0] + WS_ARG) == 1, f"ON callback received 1 ({c_ws.u32(ws_auto[0] + WS_ARG):#x})")
+check(texts == ["WiFiSync", "ON >"], f"Mods lists it ON with its submenu ({texts})")
+
 print("ALL SCENARIOS PASSED")
