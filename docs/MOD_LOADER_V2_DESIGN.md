@@ -277,6 +277,8 @@ in `/setting`. No installer ran. A deployment would put the companion files and
 startup configuration on internal storage. The worker itself uses `/tmp_bt` for
 writes, opens the qualified SD block device read-only, and issues no USB requests.
 
+The ILCE-6400 build defaults to the standalone form, whose hook starts the worker inside `/usr/bin/im.elf` or the USB debugger. `MLV2_ILCE6400_FORM=joint bash tools/native_camera/mlv2/build_wsl.sh NEW_DIR --target ilce_6400` builds the joint form (spec #65 in markwhat1/a6400-wifi): the hook is compiled without `MLV2_TARGET_ILCE6400_STANDALONE`, so it starts the worker only inside `/setting/a6400_usb_debugd.elf`. The joint build also builds WiFiSync from `mods/wifisync`, packs the same objects a second time with the auto-on flag (`mods/wifisync/build_wsl.sh --auto-on-out FILE`) and adds that copy to `MLV2.TAR` as `WiFiSync.mod`, after the default bundle and its pinned-digest checks. The archive holds `guard`, `mlv2.req`, `core.bin`, `MenuTouchFull.mod`, `ModsTabIcon.rle` and `WiFiSync.mod`, and the packager refuses it above the installer's 1 MiB cap. The build's own Mod Manager pack, `wifisync/WiFiSync.mod`, keeps flags `0x24`. The core switches the SD copy ON when it first lists it; Unicorn scenario 26 shows that with a WiFiSync-shaped stub on the first menu open.
+
 The worker verifies the archive against its build-pinned SHA-256 before extracting
 the guard, request, core and the known MenuTouchFull build and artwork asset. It
 requires stock hooks on PID 149. Its read-only presence check polls for the archive

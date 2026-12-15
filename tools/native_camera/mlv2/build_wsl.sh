@@ -1,6 +1,9 @@
 #!/bin/bash
 # Build Mod Loader v2. RX100M7 uses its released Phase B core.
 # Usage: build_wsl.sh NEW_OUTPUT_DIR [--target ilce_6400|ilce_6400a|a6100|a7c|a7c_203|ilce_7m3|ilce_7rm3a|ilce_7rm4a|zv_e10|rx100m7] [--phase-b-archive FILE]
+# MLV2_ILCE6400_FORM=joint (ilce_6400 only; unset or standalone is the default) builds the joint SD boot
+# form: the hook fires only inside /setting/a6400_usb_debugd.elf, and MLV2.TAR also carries WiFiSync.mod,
+# built from this tree's mods/wifisync and packed with the auto-on flag.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 usage() {
@@ -23,6 +26,19 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+FORM="${MLV2_ILCE6400_FORM:-standalone}"
+if [[ "$FORM" != standalone && "$FORM" != joint ]]; then
+    echo "MLV2_ILCE6400_FORM must be standalone or joint, not '$FORM'" >&2
+    exit 2
+fi
+if [[ "$FORM" == joint && "$TARGET" != ilce_6400 && "$TARGET" != a6400 ]]; then
+    echo "MLV2_ILCE6400_FORM=joint is for --target ilce_6400 only" >&2
+    exit 2
+fi
+if [[ "$FORM" == joint && "${CI_SKIP_SYSROOT:-0}" == 1 ]]; then
+    echo "MLV2_ILCE6400_FORM=joint builds the SD companions, which CI_SKIP_SYSROOT=1 skips" >&2
+    exit 2
+fi
 if [[ "$TARGET" == "rx100m7" ]]; then
     if [[ -z "$phase_b_archive" ]]; then
         echo "DSC-RX100M7 1.00 (29110_03.2021050601) requires --phase-b-archive FILE" >&2
@@ -196,7 +212,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
             "$D/card_read.c" -lgcc -o "$OUT/companion/mlv2_card_read.elf"
         arm-linux-gnueabi-strip -s "$OUT/companion/mlv2_card_read.elf"
         hook_defs=("${target_defs[@]}")
-        if [[ "$TARGET" == "ilce_6400" ]]; then
+        if [[ "$TARGET" == "ilce_6400" && "$FORM" == standalone ]]; then
             hook_defs+=(-DMLV2_TARGET_ILCE6400_STANDALONE=1)
         fi
         "$CC" -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
@@ -220,7 +236,14 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
         fi
         # ILCE-7RM4A (E0828): packaged below, once its demo mods are built.
         if [[ "$TARGET" != "ilce_7rm4a" ]]; then
-            python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET"
+            sd_pkg=()
+            if [[ "$FORM" == joint ]]; then
+                # WiFiSync from this tree: $OUT/wifisync/WiFiSync.mod is its usual Mod Manager pack, and
+                # a second pack of the same objects with the auto-on flag goes into MLV2.TAR.
+                bash mods/wifisync/build_wsl.sh "$OUT/wifisync" --auto-on-out "$OUT/wifisync/WiFiSync-auto-on.mod"
+                sd_pkg=(--wifisync-auto-on "$OUT/wifisync/WiFiSync-auto-on.mod")
+            fi
+            python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET" "${sd_pkg[@]}"
         fi
     fi
 fi

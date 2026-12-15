@@ -53,6 +53,19 @@ def _write_core_build(bdir: Path) -> None:
         (bdir / name).write_bytes(data)
 
 
+ARM_GCC = shutil.which("arm-linux-gnueabi-gcc")
+STANDALONE_DEFINE = "-DMLV2_TARGET_ILCE6400_STANDALONE=1"
+
+
+def _run_build(out: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """build_wsl.sh OUT ARGS with MLV2_ILCE6400_FORM and CI_SKIP_SYSROOT taken only from env."""
+    full = {k: v for k, v in os.environ.items() if k not in ("MLV2_ILCE6400_FORM", "CI_SKIP_SYSROOT")}
+    full.update(env)
+    return subprocess.run(
+        ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args], env=full, capture_output=True, text=True
+    )
+
+
 def _make_fw200_sd_build(
     build_dir: Path,
     *,
@@ -184,6 +197,82 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "default bundle"):
                 package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws, mods=[other])
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
+
+
+class Ilce6400FormSwitchTests(unittest.TestCase):
+    """MLV2_ILCE6400_FORM in build_wsl.sh: unset or standalone is today's build, joint the joint form."""
+
+    def test_unknown_form_other_body_or_skipped_companions_are_refused_before_any_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, args, env in (
+                ("bogus", ("--target", "ilce_6400"), {"MLV2_ILCE6400_FORM": "bogus"}),
+                ("a7c", ("--target", "a7c"), {"MLV2_ILCE6400_FORM": "joint"}),
+                ("ci", ("--target", "ilce_6400"), {"MLV2_ILCE6400_FORM": "joint", "CI_SKIP_SYSROOT": "1"}),
+            ):
+                out = Path(tmp) / label
+                res = _run_build(out, *args, env=env)
+                self.assertEqual(res.returncode, 2, f"{label}: {res.stderr}")
+                self.assertIn("MLV2_ILCE6400_FORM", res.stderr, label)
+                self.assertFalse(out.exists(), label)
+
+
+@unittest.skipUnless(ARM_GCC and os.name != "nt", "needs arm-linux-gnueabi-gcc on PATH")
+class Ilce6400JointBuildTests(unittest.TestCase):
+    """One real standalone (form unset) and one joint build, with every ARM gcc call logged."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        (tmp / "bin").mkdir()
+        wrapper = tmp / "bin" / "arm-linux-gnueabi-gcc"
+        wrapper.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GCC_CALL_LOG"\nexec \'{ARM_GCC}\' "$@"\n')
+        wrapper.chmod(0o755)
+        path = f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"
+        cls.out, cls.gcc_calls = {}, {}
+        for form, env in (("standalone", {}), ("joint", {"MLV2_ILCE6400_FORM": "joint"})):
+            out, log = tmp / form, tmp / f"gcc-{form}.log"
+            res = _run_build(out, "--target", "ilce_6400", env={**env, "PATH": path, "GCC_CALL_LOG": str(log)})
+            if res.returncode:
+                cls._tmp.cleanup()
+                raise AssertionError(f"{form} build failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
+            cls.out[form] = out
+            cls.gcc_calls[form] = log.read_text().splitlines()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _hook_compile_args(self, form: str) -> list[str]:
+        lines = [line for line in self.gcc_calls[form] if "sd_boot_hook.c" in line]
+        self.assertEqual(len(lines), 1, f"{form} hook compile lines: {lines}")
+        return lines[0].split()
+
+    def test_joint_form_leaves_the_standalone_define_out_of_the_hook_compile_line(self) -> None:
+        self.assertIn(STANDALONE_DEFINE, self._hook_compile_args("standalone"))
+        self.assertNotIn(STANDALONE_DEFINE, self._hook_compile_args("joint"))
+
+    def test_joint_hook_matches_only_the_debugger_executable(self) -> None:
+        for form, im_target in (("standalone", True), ("joint", False)):
+            hook = (self.out[form] / "companion" / inst6400.HOOK_NAME).read_bytes()
+            self.assertIn(b"/setting/a6400_usb_debugd.elf\0", hook, form)
+            self.assertEqual(b"/usr/bin/im.elf\0" in hook, im_target, form)
+
+    def test_joint_archive_adds_the_auto_on_wifisync_and_passes_the_installer_validation(self) -> None:
+        self.assertEqual(list(_tar_members(self.out["standalone"] / "card/MLV2.TAR")), JOINT_MEMBERS[:5])
+        joint = self.out["joint"]
+        members = _tar_members(joint / "card/MLV2.TAR")
+        self.assertEqual(list(members), JOINT_MEMBERS)
+        for name, digest in PINNED_ASSETS.items():
+            self.assertEqual(hashlib.sha256(members[name]).hexdigest(), digest, name)
+        sd_mod = members["WiFiSync.mod"]
+        mm_mod = (joint / "wifisync" / "WiFiSync.mod").read_bytes()  # the same build's Mod Manager pack
+        self.assertEqual(_smod_flags(sd_mod), 0x2C)
+        self.assertEqual(_smod_flags(mm_mod), 0x24)
+        self.assertEqual(sd_mod[:8] + sd_mod[12:], mm_mod[:8] + mm_mod[12:], "only the flags word differs")
+        info = inst6400.validate_sd_build(joint)
+        self.assertEqual(info["tar_members"], JOINT_MEMBERS)
+        self.assertLessEqual(info["tar_bytes"], inst6400.MAX_CARD_ARCHIVE)
 
 
 class Ilce6400InstallerTests(unittest.TestCase):
