@@ -53,6 +53,16 @@ spec65_toolchain() {
     . "$env_sh"
 }
 
+# tests/test_liveview_quality_mod.py compiles with the first `cc` on PATH, and
+# in a Claude shell that is ~/.local/bin/cc, a launcher, not a compiler. This
+# puts a `cc` that is /usr/bin/gcc first; every other command resolves as before.
+spec65_host_cc() {
+    local bin=$SPEC65_ROOT/artifacts/spec65-check/bin
+    [[ -x /usr/bin/gcc ]] || return 0
+    mkdir -p "$bin" && ln -sfn /usr/bin/gcc "$bin/cc" || return 1
+    PATH=$bin:$PATH
+}
+
 # How many baseline IDs the given paths cover: a path that is the ID, one of its
 # parent node IDs, its file, or a folder above it.
 spec65_covered() {
@@ -108,6 +118,7 @@ spec65_pytest() {
         return 0
     fi
     spec65_toolchain || return 1
+    spec65_host_cc || return 1
     local deselect=() want got out rc
     for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
         deselect+=(--deselect "$id")
