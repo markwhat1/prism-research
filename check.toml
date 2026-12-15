@@ -8,8 +8,9 @@
 # `check.py full`, which is spec65_check_full.sh (structural checks and pytest
 # over tests/) and then each [run] suite once.
 base = "main"
-# The picked test files, minus the script-style suites, with the two baseline
-# failures deselected by exact node ID (SPEC65_BASELINE_DESELECT in the script).
+# The picked test files, minus the script-style suites, with the 60 tests that
+# fail at base deselected by exact node ID (SPEC65_BASELINE_DESELECT in the
+# script, each with its reason).
 quick = "bash scripts/spec65_pytest.sh"
 full = "bash scripts/spec65_check_full.sh"
 # Plain `uv tool run pyright` loads the workspace's pyrightconfig.json above
@@ -22,6 +23,9 @@ ruff = "uv tool run ruff check"
 # .py file would fail it. This prints the files and passes; `ruff` above still
 # fails on new lint findings.
 ruff_format = "echo ruff format not run on this fork, upstream is not ruff-formatted:"
+# Provisional cap (the serial run of ticket #66 before the cc fix skipped 1680);
+# ticket #66 sets it to the measured full run's count.
+max_skips = 1680
 
 # check.py resolves each target with Path.glob, so a listed test file that does
 # not exist yet is picked up once it lands. A [map] entry turns check.py's
