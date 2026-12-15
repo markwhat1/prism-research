@@ -1,4 +1,5 @@
 """Tests for ILCE-6400 FW 2.00 (8.2.6.0) standalone SD-card auto-boot and installer."""
+
 from __future__ import annotations
 
 import hashlib
@@ -25,7 +26,14 @@ WORKER = MLV2 / "sd_boot_ilce6400.sh"
 
 # The joint form's MLV2.TAR (spec #65, markwhat1/a6400-wifi#67): the default ILCE-6400 bundle plus the
 # auto-on WiFiSync, in this order.
-JOINT_MEMBERS = ["guard", "mlv2.req", "core.bin", "MenuTouchFull.mod", "ModsTabIcon.rle", "WiFiSync.mod"]
+JOINT_MEMBERS = [
+    "guard",
+    "mlv2.req",
+    "core.bin",
+    "MenuTouchFull.mod",
+    "ModsTabIcon.rle",
+    "WiFiSync.mod",
+]
 # The default bundle's pinned assets (MenuTouchFull and the Mods tab icon).
 PINNED_ASSETS = {
     "MenuTouchFull.mod": "128881e4e274d7aeb5865250594064d90f773ce3f8e6620fce0e1f675ee6edfa",
@@ -36,8 +44,22 @@ PINNED_ASSETS = {
 def _smod_v2(name: str, flags: int) -> bytes:
     """A minimal SMOD v2 file: header and a two-instruction body."""
     code = b"\x70\x47\x00\xbf"
-    return struct.pack("<III32s6I", 0x444F4D53, 2, flags, name.encode("ascii").ljust(32, b"\0"),
-                       len(code), 0, 0, 1, 1, 0) + code
+    return (
+        struct.pack(
+            "<III32s6I",
+            0x444F4D53,
+            2,
+            flags,
+            name.encode("ascii").ljust(32, b"\0"),
+            len(code),
+            0,
+            0,
+            1,
+            1,
+            0,
+        )
+        + code
+    )
 
 
 def _smod_flags(data: bytes) -> int:
@@ -50,7 +72,11 @@ def _tar_members(path: Path) -> dict[str, bytes]:
 
 
 def _write_core_build(bdir: Path) -> None:
-    for name, data in (("mlv2_guard_arm", b"G"), ("mlv2.req", b"R"), ("core.bin", b"C")):
+    for name, data in (
+        ("mlv2_guard_arm", b"G"),
+        ("mlv2.req", b"R"),
+        ("core.bin", b"C"),
+    ):
         (bdir / name).write_bytes(data)
     (bdir / "companion").mkdir()
     (bdir / "companion/mlv2_guard_compact.elf").write_bytes(b"SMALL")
@@ -62,13 +88,19 @@ COMPACT_LIBC = os.environ.get("SPEC65_COMPACT_LIBC", "")
 STANDALONE_DEFINE = "-DMLV2_TARGET_ILCE6400_STANDALONE=1"
 
 
-def _run_build(out: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_build(
+    out: Path, *args: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
     """build_wsl.sh OUT ARGS with the form, the small guard's libc and CI_SKIP_SYSROOT taken only from env."""
     dropped = ("MLV2_ILCE6400_FORM", "MLV2_COMPACT_LIBC", "CI_SKIP_SYSROOT")
     full = {k: v for k, v in os.environ.items() if k not in dropped}
     full.update(env)
     return subprocess.run(
-        ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args], env=full, capture_output=True, text=True, check=False
+        ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args],
+        env=full,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -113,7 +145,9 @@ def _make_fw200_sd_build(
     tar_sha = inst6400.sha256_bytes(tar_bytes)
     (build_dir / "card" / "MLV2.TAR").write_bytes(tar_bytes)
     (build_dir / "companion" / inst6400.HOOK_NAME).write_bytes(hook)
-    (build_dir / "companion" / inst6400.READER_NAME).write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 57 + b"CARDREAD")
+    (build_dir / "companion" / inst6400.READER_NAME).write_bytes(
+        b"\x7fELF\x01\x01\x01" + b"\x00" * 57 + b"CARDREAD"
+    )
     (build_dir / "companion" / inst6400.SCRIPT_NAME).write_bytes(
         f"#!/bin/sh\nset -- {tar_sha}\necho ok\n".encode("ascii")
     )
@@ -124,7 +158,9 @@ class SdBootIlce6400WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = WORKER.read_text(encoding="ascii")
 
-    @unittest.skipUnless(os.name != "nt" and shutil.which("sh"), "no POSIX sh on this host")
+    @unittest.skipUnless(
+        os.name != "nt" and shutil.which("sh"), "no POSIX sh on this host"
+    )
     def test_posix_syntax(self) -> None:
         subprocess.run(["sh", "-n", str(WORKER)], check=True)
 
@@ -145,10 +181,16 @@ class SdBootIlce6400WorkerTests(unittest.TestCase):
         build = (MLV2 / "build_wsl.sh").read_text(encoding="ascii")
         self.assertIn("MLV2_TARGET_ILCE6400_STANDALONE=1", build)
 
-    def test_package_ilce6400_uses_standalone_worker_and_excludes_arrivederci(self) -> None:
+    def test_package_ilce6400_uses_standalone_worker_and_excludes_arrivederci(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
-            for name, data in (("mlv2_guard_arm", b"G"), ("mlv2.req", b"R"), ("core.bin", b"C")):
+            for name, data in (
+                ("mlv2_guard_arm", b"G"),
+                ("mlv2.req", b"R"),
+                ("core.bin", b"C"),
+            ):
                 (bdir / name).write_bytes(data)
             res = package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400")
             self.assertIn("MenuTouchFull.mod", res["members"])
@@ -157,32 +199,45 @@ class SdBootIlce6400WorkerTests(unittest.TestCase):
             self.assertNotIn("UsbStreamingTest.mod", res["members"])
             script = (bdir / "companion/mlv2_sd_boot.sh").read_text(encoding="ascii")
             payload = (bdir / "card/MLV2.TAR").read_bytes()
-            self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
-            self.assertIn("ILCE-6400 FW 2.00 (8.2.6.0) SD worker of the standalone and the joint form", script)
+            self.assertEqual(
+                script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}"
+            )
+            self.assertIn(
+                "ILCE-6400 FW 2.00 (8.2.6.0) SD worker of the standalone and the joint form",
+                script,
+            )
             self.assertIn("find_im_pid()", script)
 
 
 class Ilce6400JointPackageTests(unittest.TestCase):
     """package_mlv2_sd's joint form: the default bundle, its checks, and an auto-on WiFiSync."""
 
-    def test_joint_package_keeps_the_default_bundle_and_adds_auto_on_wifisync(self) -> None:
+    def test_joint_package_keeps_the_default_bundle_and_adds_auto_on_wifisync(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
             _write_core_build(bdir)
             ws = bdir / "wifisync" / "WiFiSync-auto-on.mod"
             ws.parent.mkdir()
             ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
-            res = package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+            res = package_mlv2_sd.build_mlv2_sd_package(
+                bdir, target="ilce_6400", wifisync_auto_on=ws
+            )
             payload = (bdir / "card/MLV2.TAR").read_bytes()
             members = _tar_members(bdir / "card/MLV2.TAR")
             self.assertEqual(list(members), JOINT_MEMBERS)
             self.assertEqual(res["members"], JOINT_MEMBERS)
             for name, digest in PINNED_ASSETS.items():
-                self.assertEqual(hashlib.sha256(members[name]).hexdigest(), digest, name)
+                self.assertEqual(
+                    hashlib.sha256(members[name]).hexdigest(), digest, name
+                )
             self.assertEqual(members["guard"], b"SMALL")
             self.assertEqual(members["WiFiSync.mod"], ws.read_bytes())
             script = (bdir / "companion/mlv2_sd_boot.sh").read_text(encoding="ascii")
-            self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
+            self.assertEqual(
+                script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}"
+            )
 
     def test_joint_package_refuses_the_tracked_mod_manager_wifisync(self) -> None:
         # mods/wifisync/WiFiSync.mod is the Mod Manager prebuilt: RELOC | SUBMENU, no auto-on bit.
@@ -192,7 +247,9 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             bdir = Path(tmp)
             _write_core_build(bdir)
             with self.assertRaisesRegex(ValueError, "auto-on"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=prebuilt)
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400", wifisync_auto_on=prebuilt
+                )
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
 
     def test_joint_package_refuses_another_mod_or_another_body(self) -> None:
@@ -202,13 +259,19 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             other = bdir / "Other.mod"
             other.write_bytes(_smod_v2("Other", 0x2C))
             with self.assertRaisesRegex(ValueError, "WiFiSync"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=other)
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400", wifisync_auto_on=other
+                )
             ws = bdir / "WiFiSync.mod"
             ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
             with self.assertRaisesRegex(ValueError, "ILCE-6400"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400a", wifisync_auto_on=ws)
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400a", wifisync_auto_on=ws
+                )
             with self.assertRaisesRegex(ValueError, "default bundle"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws, mods=[other])
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400", wifisync_auto_on=ws, mods=[other]
+                )
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
 
     def test_joint_package_never_takes_the_static_guard(self) -> None:
@@ -219,7 +282,9 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             ws = bdir / "WiFiSync.mod"
             ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
             with self.assertRaisesRegex(ValueError, "MLV2_COMPACT_LIBC"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400", wifisync_auto_on=ws
+                )
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
 
     def test_joint_package_that_overfills_tmp_bt_is_refused(self) -> None:
@@ -231,11 +296,15 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             ws = bdir / "WiFiSync.mod"
             ws.write_bytes(_smod_v2("WiFiSync", 0x2C))
             with self.assertRaisesRegex(ValueError, "/tmp_bt.*1048576"):
-                package_mlv2_sd.build_mlv2_sd_package(bdir, target="ilce_6400", wifisync_auto_on=ws)
+                package_mlv2_sd.build_mlv2_sd_package(
+                    bdir, target="ilce_6400", wifisync_auto_on=ws
+                )
             self.assertFalse((bdir / "card/MLV2.TAR").exists())
             self.assertFalse((bdir / "companion/mlv2_sd_boot.sh").exists())
 
-    def test_tmp_bt_peak_counts_pages_of_the_archive_its_members_and_the_worker_files(self) -> None:
+    def test_tmp_bt_peak_counts_pages_of_the_archive_its_members_and_the_worker_files(
+        self,
+    ) -> None:
         for label, members, pages in (
             # 10,240-byte archive: 3 pages. Members: 2 + 1. The worker's receipt and check.log: 2.
             ("small files", {"guard": b"G" * 5000, "core.bin": b"C"}, 8),
@@ -243,18 +312,26 @@ class Ilce6400JointPackageTests(unittest.TestCase):
             ("past 16 pages", {"guard": b"G" * 65_537}, 41),
         ):
             with self.subTest(label):
-                self.assertEqual(package_mlv2_sd.tmp_bt_peak(make_card_tar(members)), pages * 4096)
+                self.assertEqual(
+                    package_mlv2_sd.tmp_bt_peak(make_card_tar(members)), pages * 4096
+                )
 
 
 class Ilce6400FormSwitchTests(unittest.TestCase):
     """MLV2_ILCE6400_FORM in build_wsl.sh: unset or standalone is today's build, joint the joint form."""
 
-    def test_unknown_form_other_body_or_skipped_companions_are_refused_before_any_output(self) -> None:
+    def test_unknown_form_other_body_or_skipped_companions_are_refused_before_any_output(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             for label, args, env in (
                 ("bogus", ("--target", "ilce_6400"), {"MLV2_ILCE6400_FORM": "bogus"}),
                 ("a7c", ("--target", "a7c"), {"MLV2_ILCE6400_FORM": "joint"}),
-                ("ci", ("--target", "ilce_6400"), {"MLV2_ILCE6400_FORM": "joint", "CI_SKIP_SYSROOT": "1"}),
+                (
+                    "ci",
+                    ("--target", "ilce_6400"),
+                    {"MLV2_ILCE6400_FORM": "joint", "CI_SKIP_SYSROOT": "1"},
+                ),
             ):
                 out = Path(tmp) / label
                 res = _run_build(out, *args, env=env)
@@ -262,7 +339,9 @@ class Ilce6400FormSwitchTests(unittest.TestCase):
                 self.assertIn("MLV2_ILCE6400_FORM", res.stderr, label)
                 self.assertFalse(out.exists(), label)
 
-    def test_joint_form_without_this_cameras_libc_is_refused_before_any_output(self) -> None:
+    def test_joint_form_without_this_cameras_libc_is_refused_before_any_output(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             other = Path(tmp) / "other" / "libc-2.11.2.so"
             other.parent.mkdir()
@@ -275,7 +354,10 @@ class Ilce6400FormSwitchTests(unittest.TestCase):
                 with self.subTest(label):
                     out = Path(tmp) / label.replace(" ", "-")
                     res = _run_build(
-                        out, "--target", "ilce_6400", env={"MLV2_ILCE6400_FORM": "joint", **env}
+                        out,
+                        "--target",
+                        "ilce_6400",
+                        env={"MLV2_ILCE6400_FORM": "joint", **env},
                     )
                     self.assertEqual(res.returncode, 2, res.stderr)
                     self.assertIn("MLV2_COMPACT_LIBC", res.stderr)
@@ -295,17 +377,26 @@ class Ilce6400JointBuildTests(unittest.TestCase):
         tmp = Path(cls._tmp.name)
         (tmp / "bin").mkdir()
         wrapper = tmp / "bin" / "arm-linux-gnueabi-gcc"
-        wrapper.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GCC_CALL_LOG"\nexec \'{ARM_GCC}\' "$@"\n')
+        wrapper.write_text(
+            f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GCC_CALL_LOG"\nexec \'{ARM_GCC}\' "$@"\n'
+        )
         wrapper.chmod(0o755)
         path = f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"
         cls.out, cls.gcc_calls = {}, {}
         joint = {"MLV2_ILCE6400_FORM": "joint", "MLV2_COMPACT_LIBC": COMPACT_LIBC}
         for form, env in (("standalone", {}), ("joint", joint)):
             out, log = tmp / form, tmp / f"gcc-{form}.log"
-            res = _run_build(out, "--target", "ilce_6400", env={**env, "PATH": path, "GCC_CALL_LOG": str(log)})
+            res = _run_build(
+                out,
+                "--target",
+                "ilce_6400",
+                env={**env, "PATH": path, "GCC_CALL_LOG": str(log)},
+            )
             if res.returncode:
                 cls._tmp.cleanup()
-                raise AssertionError(f"{form} build failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
+                raise AssertionError(
+                    f"{form} build failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+                )
             cls.out[form] = out
             cls.gcc_calls[form] = log.read_text().splitlines()
 
@@ -318,7 +409,9 @@ class Ilce6400JointBuildTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, f"{form} hook compile lines: {lines}")
         return lines[0].split()
 
-    def test_joint_form_leaves_the_standalone_define_out_of_the_hook_compile_line(self) -> None:
+    def test_joint_form_leaves_the_standalone_define_out_of_the_hook_compile_line(
+        self,
+    ) -> None:
         self.assertIn(STANDALONE_DEFINE, self._hook_compile_args("standalone"))
         self.assertNotIn(STANDALONE_DEFINE, self._hook_compile_args("joint"))
 
@@ -328,28 +421,48 @@ class Ilce6400JointBuildTests(unittest.TestCase):
             self.assertIn(b"/setting/a6400_usb_debugd.elf\0", hook, form)
             self.assertEqual(b"/usr/bin/im.elf\0" in hook, im_target, form)
 
-    def test_joint_archive_adds_the_auto_on_wifisync_and_passes_the_installer_validation(self) -> None:
-        self.assertEqual(list(_tar_members(self.out["standalone"] / "card/MLV2.TAR")), JOINT_MEMBERS[:5])
+    def test_joint_archive_adds_the_auto_on_wifisync_and_passes_the_installer_validation(
+        self,
+    ) -> None:
+        self.assertEqual(
+            list(_tar_members(self.out["standalone"] / "card/MLV2.TAR")),
+            JOINT_MEMBERS[:5],
+        )
         joint = self.out["joint"]
         members = _tar_members(joint / "card/MLV2.TAR")
         self.assertEqual(list(members), JOINT_MEMBERS)
         for name, digest in PINNED_ASSETS.items():
             self.assertEqual(hashlib.sha256(members[name]).hexdigest(), digest, name)
         sd_mod = members["WiFiSync.mod"]
-        mm_mod = (joint / "wifisync" / "WiFiSync.mod").read_bytes()  # the same build's Mod Manager pack
+        mm_mod = (
+            joint / "wifisync" / "WiFiSync.mod"
+        ).read_bytes()  # the same build's Mod Manager pack
         self.assertEqual(_smod_flags(sd_mod), 0x2C)
         self.assertEqual(_smod_flags(mm_mod), 0x24)
-        self.assertEqual(sd_mod[:8] + sd_mod[12:], mm_mod[:8] + mm_mod[12:], "only the flags word differs")
+        self.assertEqual(
+            sd_mod[:8] + sd_mod[12:],
+            mm_mod[:8] + mm_mod[12:],
+            "only the flags word differs",
+        )
         info = inst6400.validate_sd_build(joint)
         self.assertEqual(info["tar_members"], JOINT_MEMBERS)
-        self.assertLessEqual((joint / "card/MLV2.TAR").stat().st_size, inst6400.MAX_CARD_ARCHIVE)
+        self.assertLessEqual(
+            (joint / "card/MLV2.TAR").stat().st_size, inst6400.MAX_CARD_ARCHIVE
+        )
 
-    def test_joint_archive_holds_the_small_guard_and_fits_the_cameras_tmp_bt(self) -> None:
+    def test_joint_archive_holds_the_small_guard_and_fits_the_cameras_tmp_bt(
+        self,
+    ) -> None:
         joint = self.out["joint"]
         guard = _tar_members(joint / "card/MLV2.TAR")["guard"]
-        self.assertEqual(guard, (joint / "companion/mlv2_guard_compact.elf").read_bytes())
+        self.assertEqual(
+            guard, (joint / "companion/mlv2_guard_compact.elf").read_bytes()
+        )
         self.assertLess(len(guard), 20_000)
-        self.assertLessEqual(package_mlv2_sd.tmp_bt_peak((joint / "card/MLV2.TAR").read_bytes()), 1_048_576)
+        self.assertLessEqual(
+            package_mlv2_sd.tmp_bt_peak((joint / "card/MLV2.TAR").read_bytes()),
+            1_048_576,
+        )
 
 
 class Ilce6400InstallerTests(unittest.TestCase):
@@ -374,9 +487,14 @@ class Ilce6400InstallerTests(unittest.TestCase):
             self.assertIn("Arrivederci.mod", info_arr["tar_members"])
 
             for mode in ("install", "uninstall", "full-install", "full-uninstall"):
-                self.assertEqual(inst6400.main(["--mode", mode, "--build", str(good)]), 2)
+                self.assertEqual(
+                    inst6400.main(["--mode", mode, "--build", str(good)]), 2
+                )
 
-    @unittest.skipUnless(os.name != "nt" and shutil.which("sh") and shutil.which("sha256sum"), "requires POSIX sh and sha256sum")
+    @unittest.skipUnless(
+        os.name != "nt" and shutil.which("sh") and shutil.which("sha256sum"),
+        "requires POSIX sh and sha256sum",
+    )
     def test_worker_install_and_full_uninstall_overlay_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -393,7 +511,9 @@ class Ilce6400InstallerTests(unittest.TestCase):
             (setting / "Backup.bin").write_bytes(b"BACKUP")
             (setting / "disable_sd_boot").write_bytes(b"1")
             (etc / "toprc").write_bytes(b"TOPRC")
-            (etc / "ld.so.preload").write_text("/setting/other_lib.so\n", encoding="ascii")
+            (etc / "ld.so.preload").write_text(
+                "/setting/other_lib.so\n", encoding="ascii"
+            )
 
             nonce = "a" * 32
             companions = info["companions"]
@@ -402,9 +522,13 @@ class Ilce6400InstallerTests(unittest.TestCase):
                 ("sh", f"sdboot_{nonce}_sh"),
                 ("read", f"sdboot_{nonce}_read"),
             ):
-                (stage / st_name).write_bytes(Path(str(companions[key]["path"])).read_bytes())
+                (stage / st_name).write_bytes(
+                    Path(str(companions[key]["path"])).read_bytes()
+                )
 
-            inst_sh = inst6400.build_worker_script(mode="install", nonce=nonce, companions=companions)
+            inst_sh = inst6400.build_worker_script(
+                mode="install", nonce=nonce, companions=companions
+            )
             uninst_sh = inst6400.build_worker_script(mode="uninstall", nonce=nonce)
 
             done_file = stage / f"sdboot_{nonce}.done"
@@ -419,7 +543,10 @@ class Ilce6400InstallerTests(unittest.TestCase):
                 MLV2_TEST_SKIP_MOUNT_CHECK="1",
             )
             subprocess.run(["sh", "-c", inst_sh.decode("ascii")], env=env, check=True)
-            self.assertEqual(done_file.read_text(encoding="ascii").strip(), f"__A6400_SDBOOT_DONE__:{nonce}:INSTALLED")
+            self.assertEqual(
+                done_file.read_text(encoding="ascii").strip(),
+                f"__A6400_SDBOOT_DONE__:{nonce}:INSTALLED",
+            )
             self.assertFalse((setting / "disable_sd_boot").exists())
             self.assertEqual(
                 (etc / "ld.so.preload").read_text(encoding="ascii"),
@@ -427,8 +554,14 @@ class Ilce6400InstallerTests(unittest.TestCase):
             )
 
             subprocess.run(["sh", "-c", uninst_sh.decode("ascii")], env=env, check=True)
-            self.assertEqual(done_file.read_text(encoding="ascii").strip(), f"__A6400_SDBOOT_DONE__:{nonce}:UNINSTALLED")
-            self.assertEqual((etc / "ld.so.preload").read_text(encoding="ascii"), "/setting/other_lib.so\n")
+            self.assertEqual(
+                done_file.read_text(encoding="ascii").strip(),
+                f"__A6400_SDBOOT_DONE__:{nonce}:UNINSTALLED",
+            )
+            self.assertEqual(
+                (etc / "ld.so.preload").read_text(encoding="ascii"),
+                "/setting/other_lib.so\n",
+            )
             self.assertFalse((setting / inst6400.HOOK_NAME).exists())
             self.assertFalse((setting / inst6400.SCRIPT_NAME).exists())
             self.assertFalse((setting / inst6400.READER_NAME).exists())

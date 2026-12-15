@@ -44,9 +44,7 @@ OUR_LINE = inst6400.PRELOAD_ENTRY.encode("ascii")
 ETC_DEVICE = "/dev/nflasha10"
 # A synthetic /etc partition of the real size (12,582,912 bytes), not a captured image.
 ETC_IMAGE = bytes(range(256)) * (inst6400.ETC_PARTITION_BYTES // 256)
-JOINT_HOOK_PATHS = (
-    b"/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/setting/mlv2_sd_boot.sh\0"
-)
+JOINT_HOOK_PATHS = b"/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/setting/mlv2_sd_boot.sh\0"
 INFO_TEXT = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\ntransport=usb_extcmd\n"
     "transports=usb_extcmd,a6400_dbg\nfeature=0x23\nexec_timeout_ms=5000\nmax_data=4064\n"
@@ -682,7 +680,12 @@ class InstallOverDebuggerTests(DebuggerTestCase):
                 "Arrivederci.mod",
             ),
             # The static guard's size: the package fits the card, not /tmp_bt.
-            ("overfills /tmp_bt", {"joint": True, "guard": b"G" * 620_732}, b"", "1048576"),
+            (
+                "overfills /tmp_bt",
+                {"joint": True, "guard": b"G" * 620_732},
+                b"",
+                "1048576",
+            ),
         )
         for index, (label, options, hook_tail, reason) in enumerate(cases):
             with self.subTest(label):
@@ -863,13 +866,15 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         self.assertEqual(len(self.camera.ops("exec")), 2)
         self.assertEqual(len(self.camera.ops("push")), 1)
 
-
     def test_uninstall_on_another_firmware_is_refused_before_anything_is_sent(
         self,
     ) -> None:
         argv = ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]
         version = self.camera.root / "version.txt"
-        for label, text in (("other firmware", b"30100_06.2021081003\n"), ("none", None)):
+        for label, text in (
+            ("other firmware", b"30100_06.2021081003\n"),
+            ("none", None),
+        ):
             with self.subTest(label):
                 version.unlink()
                 if text is not None:

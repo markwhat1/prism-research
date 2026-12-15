@@ -25,6 +25,7 @@ Modes:
 The debugger transport stays in Python: it is glue around the Python ``tools.camera_debugger``
 client and this installer (``tools/AGENTS.md``).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -73,7 +74,14 @@ DISABLE_MARKER = "/setting/disable_sd_boot"
 # The joint form (spec #65): its hook acts only in the debugger, and its card package is exactly this.
 DEBUGGER_EXE = "/setting/a6400_usb_debugd.elf"
 IM_EXE = "/usr/bin/im.elf"
-JOINT_MEMBERS = ["guard", "mlv2.req", "core.bin", "MenuTouchFull.mod", "ModsTabIcon.rle", "WiFiSync.mod"]
+JOINT_MEMBERS = [
+    "guard",
+    "mlv2.req",
+    "core.bin",
+    "MenuTouchFull.mod",
+    "ModsTabIcon.rle",
+    "WiFiSync.mod",
+]
 # /version.txt of the ILCE-6400 FW 2.00 (8.2.6.0) rootfs (docs/WIFISYNC_PORTING.md).
 FW200_SYSTEM_VERSION = "38111_06.2021081003"
 # The camera daemon's frame payload (a6400_usb_debugd.c DATA); an exec command must be shorter.
@@ -102,7 +110,9 @@ def sha1_bytes(data: bytes) -> str:
     return hashlib.sha1(data).hexdigest()
 
 
-def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> dict[str, object]:
+def validate_sd_build(
+    build_dir: Path, *, allow_arrivederci: bool = False
+) -> dict[str, object]:
     """Validate an ILCE-6400 FW 2.00 (8.2.6.0) Option B build directory and its pinned archive digest."""
     build_dir = build_dir.resolve()
     info = json.loads((build_dir / "build.json").read_text(encoding="utf-8"))
@@ -126,7 +136,11 @@ def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> di
     read_bytes = read_path.read_bytes()
     tar_bytes = tar_path.read_bytes()
 
-    for label, blob in ((HOOK_NAME, hook_bytes), (SCRIPT_NAME, sh_bytes), (READER_NAME, read_bytes)):
+    for label, blob in (
+        (HOOK_NAME, hook_bytes),
+        (SCRIPT_NAME, sh_bytes),
+        (READER_NAME, read_bytes),
+    ):
         if not (0 < len(blob) <= MAX_CONTROL_UPLOAD):
             raise ValueError(
                 f"{label} is {len(blob)} bytes; must be 1..{MAX_CONTROL_UPLOAD} bytes for single-packet Jiritsu upload"
@@ -134,14 +148,18 @@ def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> di
     if hook_bytes[:4] != b"\x7fELF" or read_bytes[:4] != b"\x7fELF":
         raise ValueError("Companion hook/reader binaries must be valid ARM ELF files")
     if not (0 < len(tar_bytes) <= MAX_CARD_ARCHIVE):
-        raise ValueError(f"MLV2.TAR size {len(tar_bytes)} exceeds 1 MiB card_read limit")
+        raise ValueError(
+            f"MLV2.TAR size {len(tar_bytes)} exceeds 1 MiB card_read limit"
+        )
 
     tar_sha = sha256_bytes(tar_bytes)
     tar_sha1 = sha1_bytes(tar_bytes)
     sh_text = sh_bytes.decode("ascii")
     m = re.search(r"^set -- ([0-9a-f]{40}|[0-9a-f]{64})$", sh_text, re.M)
     if m is None or m.group(1) not in (tar_sha, tar_sha1):
-        raise ValueError("mlv2_sd_boot.sh pinned digest does not match card/MLV2.TAR SHA-256/SHA-1")
+        raise ValueError(
+            "mlv2_sd_boot.sh pinned digest does not match card/MLV2.TAR SHA-256/SHA-1"
+        )
 
     with tarfile.open(tar_path, mode="r:*") as tf:
         names = [m_info.name for m_info in tf.getmembers()]
@@ -149,7 +167,9 @@ def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> di
         if req_member not in names:
             raise ValueError(f"MLV2.TAR is missing required member {req_member!r}")
     if "UsbStreamingTest.mod" in names:
-        raise ValueError("QEMU-only UsbStreamingTest.mod must not be bundled in physical MLV2.TAR")
+        raise ValueError(
+            "QEMU-only UsbStreamingTest.mod must not be bundled in physical MLV2.TAR"
+        )
     if not allow_arrivederci and "Arrivederci.mod" in names:
         raise ValueError(
             "Arrivederci.mod must not be bundled in default physical MLV2.TAR "
@@ -167,9 +187,27 @@ def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> di
         "tar_sha1": tar_sha1,
         "tar_members": names,
         "companions": {
-            "hook": {"name": HOOK_NAME, "path": str(hook_path), "bytes": len(hook_bytes), "sha256": sha256_bytes(hook_bytes), "sha1": sha1_bytes(hook_bytes)},
-            "sh": {"name": SCRIPT_NAME, "path": str(sh_path), "bytes": len(sh_bytes), "sha256": sha256_bytes(sh_bytes), "sha1": sha1_bytes(sh_bytes)},
-            "read": {"name": READER_NAME, "path": str(read_path), "bytes": len(read_bytes), "sha256": sha256_bytes(read_bytes), "sha1": sha1_bytes(read_bytes)},
+            "hook": {
+                "name": HOOK_NAME,
+                "path": str(hook_path),
+                "bytes": len(hook_bytes),
+                "sha256": sha256_bytes(hook_bytes),
+                "sha1": sha1_bytes(hook_bytes),
+            },
+            "sh": {
+                "name": SCRIPT_NAME,
+                "path": str(sh_path),
+                "bytes": len(sh_bytes),
+                "sha256": sha256_bytes(sh_bytes),
+                "sha1": sha1_bytes(sh_bytes),
+            },
+            "read": {
+                "name": READER_NAME,
+                "path": str(read_path),
+                "bytes": len(read_bytes),
+                "sha256": sha256_bytes(read_bytes),
+                "sha1": sha1_bytes(read_bytes),
+            },
         },
     }
 
@@ -178,21 +216,27 @@ def check_joint_form(build_dir: Path) -> None:
     """ValueError unless the build is the joint form: the hook's paths and the exact MLV2.TAR members."""
     hook = (build_dir / "companion" / HOOK_NAME).read_bytes()
     if IM_EXE.encode("ascii") in hook:
-        raise ValueError(f"the hook names {IM_EXE}: this is the standalone form, not the joint form")
+        raise ValueError(
+            f"the hook names {IM_EXE}: this is the standalone form, not the joint form"
+        )
     for needed in (DEBUGGER_EXE, DISABLE_MARKER, f"/setting/{SCRIPT_NAME}"):
         if needed.encode("ascii") not in hook:
             raise ValueError(f"the hook does not name {needed}")
     with tarfile.open(build_dir / "card" / "MLV2.TAR") as card:
         names = card.getnames()
     if names != JOINT_MEMBERS:
-        raise ValueError(f"MLV2.TAR holds {names}, not the joint package's {JOINT_MEMBERS}")
+        raise ValueError(
+            f"MLV2.TAR holds {names}, not the joint package's {JOINT_MEMBERS}"
+        )
 
 
 def check_tmp_bt_fit(build_dir: Path) -> int:
     """Peak bytes of /tmp_bt the worker needs to unpack MLV2.TAR; ValueError if the camera's is too small."""
     peak = tmp_bt_peak((build_dir / "card" / "MLV2.TAR").read_bytes())
     if peak > TMP_BT_BYTES:
-        raise ValueError(f"MLV2.TAR needs {peak} bytes of /tmp_bt to unpack; the camera's holds {TMP_BT_BYTES}")
+        raise ValueError(
+            f"MLV2.TAR needs {peak} bytes of /tmp_bt to unpack; the camera's holds {TMP_BT_BYTES}"
+        )
     return peak
 
 
@@ -447,15 +491,22 @@ def preload_install_problems(data: bytes | None) -> list[str]:
     """Why an install must not touch this ``ld.so.preload``: it must hold the USB debugger's entry
     and nothing else but, on a reinstall, this installer's own (blank lines are allowed)."""
     if data is None:
-        return [f"{PRELOAD_PATH} is missing, so the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY} is not there"]
+        return [
+            f"{PRELOAD_PATH} is missing, so the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY} is not there"
+        ]
     entries = [line for line in data.split(b"\n") if line]
     problems = []
     if DEBUGGER_PRELOAD_ENTRY.encode("ascii") not in entries:
-        problems.append(f"{PRELOAD_PATH} does not hold the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY}")
+        problems.append(
+            f"{PRELOAD_PATH} does not hold the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY}"
+        )
     allowed = (DEBUGGER_PRELOAD_ENTRY.encode("ascii"), PRELOAD_ENTRY.encode("ascii"))
     unexpected = [line for line in entries if line not in allowed]
     if unexpected:
-        problems.append(f"{PRELOAD_PATH} holds other entries: " + ", ".join(repr(line.decode("utf-8", "replace")) for line in unexpected))
+        problems.append(
+            f"{PRELOAD_PATH} holds other entries: "
+            + ", ".join(repr(line.decode("utf-8", "replace")) for line in unexpected)
+        )
     return problems
 
 
@@ -505,18 +556,26 @@ class CommandPrefixTransport:
     def _local(self, path: Path) -> str:
         if not self.windows:
             return str(path)
-        proc = subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            ["wslpath", "-w", str(path)], capture_output=True, text=True, check=False
+        )
         if proc.returncode != 0 or not proc.stdout.strip():
             raise TransportError(f"wslpath -w {path} failed: {proc.stderr.strip()}")
         return proc.stdout.strip()
 
     def _run(self, args: list[str], timeout: float) -> tuple[int, str]:
         try:
-            proc = subprocess.run([*self.prefix, *args], capture_output=True, timeout=timeout, check=False)
+            proc = subprocess.run(
+                [*self.prefix, *args], capture_output=True, timeout=timeout, check=False
+            )
         except subprocess.TimeoutExpired as exc:
-            raise TransportError(f"debugger {args[0]} gave no answer within {timeout:.0f} s") from exc
+            raise TransportError(
+                f"debugger {args[0]} gave no answer within {timeout:.0f} s"
+            ) from exc
         except OSError as exc:
-            raise TransportError(f"could not run debugger prefix {self.prefix[0]!r}: {exc}") from exc
+            raise TransportError(
+                f"could not run debugger prefix {self.prefix[0]!r}: {exc}"
+            ) from exc
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
         # camera_debugger's main prints `Debugger: Camera error <status>: ...` and exits 1.
@@ -525,9 +584,13 @@ class CommandPrefixTransport:
             status = re.match(r"Camera error (-?\d+)", failure.group(1))
             if args[0] == "read" and status is not None and int(status.group(1)) == -2:
                 raise RemoteFileMissing(f"{args[1]} does not exist on the camera")
-            raise TransportError(f"debugger {args[0]} failed: {failure.group(1).strip()}")
+            raise TransportError(
+                f"debugger {args[0]} failed: {failure.group(1).strip()}"
+            )
         if proc.returncode != 0 and (args[0] != "exec" or err.strip()):
-            raise TransportError(f"debugger {args[0]} exited {proc.returncode}: {err.strip()[-500:]}")
+            raise TransportError(
+                f"debugger {args[0]} exited {proc.returncode}: {err.strip()[-500:]}"
+            )
         return proc.returncode, out
 
     def info(self) -> str:
@@ -544,14 +607,25 @@ class CommandPrefixTransport:
         try:
             answer = json.loads(out)
         except json.JSONDecodeError as exc:
-            raise TransportError(f"push of {remote} gave no receipt: {out.strip()[-300:]}") from exc
-        if answer.get("readback_verified") is not True or answer.get("sha256") != sha256_bytes(local.read_bytes()):
-            raise TransportError(f"push of {remote} was not verified by read-back: {out.strip()}")
+            raise TransportError(
+                f"push of {remote} gave no receipt: {out.strip()[-300:]}"
+            ) from exc
+        if answer.get("readback_verified") is not True or answer.get(
+            "sha256"
+        ) != sha256_bytes(local.read_bytes()):
+            raise TransportError(
+                f"push of {remote} was not verified by read-back: {out.strip()}"
+            )
 
     def read(self, remote: str, local: Path, limit: int) -> bool:
         if local.exists():
-            raise FileExistsError(f"{local} exists; a read never overwrites a local file")
-        _, out = self._run(["read", remote, "--output", self._local(local), "--limit", str(limit)], 60 + limit / 4064 * 0.5)
+            raise FileExistsError(
+                f"{local} exists; a read never overwrites a local file"
+            )
+        _, out = self._run(
+            ["read", remote, "--output", self._local(local), "--limit", str(limit)],
+            60 + limit / 4064 * 0.5,
+        )
         if not local.is_file():
             raise TransportError(f"debugger read of {remote} wrote no {local}")
         return "[Read limit reached]" in out
@@ -596,7 +670,9 @@ class CameraSession:
         self.transport.read(remote, local, limit)
         return local.read_bytes()
 
-    def read_or_none(self, remote: str, label: str, limit: int = SMALL_READ_LIMIT) -> bytes | None:
+    def read_or_none(
+        self, remote: str, label: str, limit: int = SMALL_READ_LIMIT
+    ) -> bytes | None:
         try:
             return self.read(remote, label, limit)
         except RemoteFileMissing:
@@ -604,16 +680,30 @@ class CameraSession:
 
     def exec(self, command: str) -> ExecResult:
         if len(command.encode("utf-8")) >= EXEC_PAYLOAD_LIMIT:
-            raise ValueError(f"exec command is {len(command)} bytes; the daemon takes at most {EXEC_PAYLOAD_LIMIT - 1}")
+            raise ValueError(
+                f"exec command is {len(command)} bytes; the daemon takes at most {EXEC_PAYLOAD_LIMIT - 1}"
+            )
         return self.transport.exec(command)
 
 
 def camera_identity(session: CameraSession) -> dict[str, str]:
     """The camera as ``camera_debugger info`` reports it (``pid=`` dropped) and its ``/version.txt``."""
     raw = session.transport.info()
-    identity = "\n".join(line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("pid="))
-    version = session.read("/version.txt", "version.txt", 256).decode("ascii", "replace").strip()
-    return {"debugger_info": raw, "identity": identity, "firmware": version.splitlines()[0].strip() if version else ""}
+    identity = "\n".join(
+        line.strip()
+        for line in raw.splitlines()
+        if line.strip() and not line.strip().startswith("pid=")
+    )
+    version = (
+        session.read("/version.txt", "version.txt", 256)
+        .decode("ascii", "replace")
+        .strip()
+    )
+    return {
+        "debugger_info": raw,
+        "identity": identity,
+        "firmware": version.splitlines()[0].strip() if version else "",
+    }
 
 
 def run_backup_etc(session: CameraSession, out_dir: Path) -> dict[str, object]:
@@ -628,26 +718,41 @@ def run_backup_etc(session: CameraSession, out_dir: Path) -> dict[str, object]:
     except (TransportError, RemoteFileMissing) as exc:
         raise RunFailed(f"could not read the camera identity: {exc}") from exc
     if camera["firmware"] != FW200_SYSTEM_VERSION:
-        raise Refused(f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}")
+        raise Refused(
+            f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}"
+        )
     reads: list[dict[str, object]] = []
     for index in (1, 2):
         image = out_dir / f"etc-backup-read{index}.img"
         if image.exists():
             raise Refused(f"{image} exists; a backup never overwrites a file")
         try:
-            limit_reached = session.transport.read(device, image, ETC_PARTITION_BYTES + 1)
+            limit_reached = session.transport.read(
+                device, image, ETC_PARTITION_BYTES + 1
+            )
         except (TransportError, RemoteFileMissing) as exc:
             raise RunFailed(f"read {index} of {device} failed: {exc}") from exc
         data = image.read_bytes()
-        reads.append({"file": image.name, "bytes": len(data), "sha256": sha256_bytes(data), "limit_reached": limit_reached})
+        reads.append(
+            {
+                "file": image.name,
+                "bytes": len(data),
+                "sha256": sha256_bytes(data),
+                "limit_reached": limit_reached,
+            }
+        )
     problems = []
     for item in reads:
         if cast(int, item["bytes"]) < ETC_PARTITION_BYTES:
-            problems.append(f"{item['file']}: short read, {item['bytes']} of {ETC_PARTITION_BYTES} bytes")
+            problems.append(
+                f"{item['file']}: short read, {item['bytes']} of {ETC_PARTITION_BYTES} bytes"
+            )
         elif cast(int, item["bytes"]) > ETC_PARTITION_BYTES or item["limit_reached"]:
             problems.append(f"{item['file']}: data past {ETC_PARTITION_BYTES} bytes")
     if reads[0]["sha256"] != reads[1]["sha256"]:
-        problems.append(f"the two reads differ: {reads[0]['sha256']} != {reads[1]['sha256']}")
+        problems.append(
+            f"the two reads differ: {reads[0]['sha256']} != {reads[1]['sha256']}"
+        )
     receipt: dict[str, object] = {
         "kind": BACKUP_RECEIPT_KIND,
         "status": "backup_failed" if problems else "backup_verified",
@@ -679,26 +784,39 @@ def backup_receipt_problems(receipt: object, folder: Path) -> list[str]:
     if receipt.get("status") != "backup_verified":
         problems.append(f"status is {receipt.get('status')!r}, not 'backup_verified'")
     if receipt.get("partition_bytes") != ETC_PARTITION_BYTES:
-        problems.append(f"partition size {receipt.get('partition_bytes')!r} is not {ETC_PARTITION_BYTES}")
+        problems.append(
+            f"partition size {receipt.get('partition_bytes')!r} is not {ETC_PARTITION_BYTES}"
+        )
     camera = receipt.get("camera")
     if not isinstance(camera, dict) or not camera.get("identity"):
         problems.append("no camera identity")
     elif camera.get("firmware") != FW200_SYSTEM_VERSION:
-        problems.append(f"firmware {camera.get('firmware')!r} is not FW 2.00 {FW200_SYSTEM_VERSION!r}")
+        problems.append(
+            f"firmware {camera.get('firmware')!r} is not FW 2.00 {FW200_SYSTEM_VERSION!r}"
+        )
     reads = receipt.get("reads")
-    if not isinstance(reads, list) or len(reads) != 2 or not all(isinstance(item, dict) for item in reads):
+    if (
+        not isinstance(reads, list)
+        or len(reads) != 2
+        or not all(isinstance(item, dict) for item in reads)
+    ):
         return problems + ["it does not list exactly two reads"]
     for item in reads:
         name = str(item.get("file"))
         digest = str(item.get("sha256"))
         if item.get("bytes") != ETC_PARTITION_BYTES:
-            problems.append(f"{name}: {item.get('bytes')!r} bytes, not {ETC_PARTITION_BYTES}")
+            problems.append(
+                f"{name}: {item.get('bytes')!r} bytes, not {ETC_PARTITION_BYTES}"
+            )
         if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             problems.append(f"{name}: no SHA-256")
         image = folder / name
         if Path(name).name != name or not image.is_file():
             problems.append(f"{name}: the image is not beside the receipt")
-        elif image.stat().st_size != ETC_PARTITION_BYTES or sha256_bytes(image.read_bytes()) != digest:
+        elif (
+            image.stat().st_size != ETC_PARTITION_BYTES
+            or sha256_bytes(image.read_bytes()) != digest
+        ):
             problems.append(f"{name}: the image no longer matches the receipt")
     if reads[0].get("sha256") != reads[1].get("sha256"):
         problems.append("the two read hashes differ")
@@ -708,7 +826,9 @@ def backup_receipt_problems(receipt: object, folder: Path) -> list[str]:
 def load_backup_receipt(path: Path | None) -> dict[str, object]:
     """The backup receipt an install needs, checked offline; Refused if absent or not qualifying."""
     if path is None:
-        raise Refused("install needs --backup-receipt from a successful backup-etc of this camera")
+        raise Refused(
+            "install needs --backup-receipt from a successful backup-etc of this camera"
+        )
     try:
         receipt = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -719,33 +839,51 @@ def load_backup_receipt(path: Path | None) -> dict[str, object]:
     return receipt
 
 
-def _stage_and_launch(session: CameraSession, nonce: str, uploads: list[tuple[Path, str]]) -> None:
+def _stage_and_launch(
+    session: CameraSession, nonce: str, uploads: list[tuple[Path, str]]
+) -> None:
     """Make the stage dir with one exec, push ``uploads`` into it, launch the worker with one exec."""
     paths = stage_paths(nonce)
     session.stage_begun = True
     try:
         staged = session.exec(stage_command(nonce))
     except TransportError as exc:
-        raise RunFailed(f"stage exec failed ({exc}); nothing under /setting or /etc was changed") from exc
+        raise RunFailed(
+            f"stage exec failed ({exc}); nothing under /setting or /etc was changed"
+        ) from exc
     if staged.status != 0 or staged.output.strip() != f"{STAGE_TAG}:{nonce}:OK":
-        raise RunFailed(f"stage dir {paths['dir']} was not created and verified (status {staged.status}, "
-                        f"output {staged.output.strip()!r}); nothing under /setting or /etc was changed")
+        raise RunFailed(
+            f"stage dir {paths['dir']} was not created and verified (status {staged.status}, "
+            f"output {staged.output.strip()!r}); nothing under /setting or /etc was changed"
+        )
     for local, remote in uploads:
         try:
             session.transport.push(local, remote)
         except TransportError as exc:
-            raise RunFailed(f"push to {remote} failed ({exc}); the worker was not started and nothing "
-                            "under /setting or /etc was changed") from exc
+            raise RunFailed(
+                f"push to {remote} failed ({exc}); the worker was not started and nothing "
+                "under /setting or /etc was changed"
+            ) from exc
     try:
         launched = session.exec(launch_command(paths["worker"], nonce))
     except TransportError as exc:
-        raise StateUnknown(f"the launching exec failed ({exc}); the worker may have started or been killed") from exc
+        raise StateUnknown(
+            f"the launching exec failed ({exc}); the worker may have started or been killed"
+        ) from exc
     if launched.status != 0 or launched.output.strip() != f"{LAUNCH_TAG}:{nonce}":
-        raise StateUnknown(f"the launching exec answered status {launched.status} with {launched.output.strip()!r}")
+        raise StateUnknown(
+            f"the launching exec answered status {launched.status} with {launched.output.strip()!r}"
+        )
 
 
-def wait_for_done(session: CameraSession, nonce: str, word: str, *, timeout: float = DONE_POLL_TIMEOUT_S,
-                  interval: float = DONE_POLL_INTERVAL_S) -> None:
+def wait_for_done(
+    session: CameraSession,
+    nonce: str,
+    word: str,
+    *,
+    timeout: float = DONE_POLL_TIMEOUT_S,
+    interval: float = DONE_POLL_INTERVAL_S,
+) -> None:
     """Poll the worker's done file with separate reads until this run's exact success receipt."""
     done = stage_paths(nonce)["done"]
     expected = done_receipt(nonce, word)
@@ -757,19 +895,25 @@ def wait_for_done(session: CameraSession, nonce: str, word: str, *, timeout: flo
             data = session.read(done, "done", 4096)
         except RemoteFileMissing:
             if session.clock() >= deadline:
-                raise StateUnknown(f"the worker's done file {done} did not appear within {timeout:.0f} s "
-                                   f"({polls} reads)") from None
+                raise StateUnknown(
+                    f"the worker's done file {done} did not appear within {timeout:.0f} s "
+                    f"({polls} reads)"
+                ) from None
             session.sleep(interval)
             continue
         except TransportError as exc:
-            raise StateUnknown(f"transport failure while polling the done file {done}: {exc}") from exc
+            raise StateUnknown(
+                f"transport failure while polling the done file {done}: {exc}"
+            ) from exc
         if data == expected:
             return
         text = data.decode("ascii", "replace")
         failed = re.fullmatch(rf"{FAIL_TAG}:{nonce}:([^\n]+)\n", text)
         if failed is not None:
             raise RunFailed(f"the worker stopped and reported {failed.group(1)}")
-        raise StateUnknown(f"{done} holds {text!r}, not this run's receipt {expected.decode('ascii').strip()!r}")
+        raise StateUnknown(
+            f"{done} holds {text!r}, not this run's receipt {expected.decode('ascii').strip()!r}"
+        )
 
 
 def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[str]:
@@ -778,7 +922,12 @@ def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[s
     One more interrupt ends it early, so a camera that no longer answers cannot hold up the record.
     """
     lines = []
-    for remote in (*COMPANION_DESTS.values(), DISABLE_MARKER, PRELOAD_PATH, STOCK_BAK_PATH):
+    for remote in (
+        *COMPANION_DESTS.values(),
+        DISABLE_MARKER,
+        PRELOAD_PATH,
+        STOCK_BAK_PATH,
+    ):
         try:
             signals.held = False
             data = session.read_or_none(remote, "state")
@@ -788,7 +937,9 @@ def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[s
             lines.append(f"  {remote}: not readable ({exc})")
             continue
         except KeyboardInterrupt:
-            lines.append(f"  read-back interrupted at {remote}; it and the files after it were not read")
+            lines.append(
+                f"  read-back interrupted at {remote}; it and the files after it were not read"
+            )
             break
         if data is None:
             lines.append(f"  {remote}: absent")
@@ -799,8 +950,15 @@ def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[s
     return lines
 
 
-def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, object], receipt: dict[str, object],
-                uploads: list[tuple[Path, str]], inert: bool) -> dict[str, object]:
+def run_install(
+    session: CameraSession,
+    *,
+    nonce: str,
+    build_info: dict[str, object],
+    receipt: dict[str, object],
+    uploads: list[tuple[Path, str]],
+    inert: bool,
+) -> dict[str, object]:
     """Install (or ``inert`` install) over the debugger; every result is read back before success."""
     try:
         camera = camera_identity(session)
@@ -808,9 +966,13 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
         raise Refused(f"could not read the camera identity: {exc}") from exc
     backed_up = cast("dict[str, object]", receipt["camera"])
     if camera["identity"] != backed_up.get("identity"):
-        raise Refused("this camera's debugger identity differs from the backup receipt's; take a backup-etc of this camera")
+        raise Refused(
+            "this camera's debugger identity differs from the backup receipt's; take a backup-etc of this camera"
+        )
     if camera["firmware"] != backed_up.get("firmware"):
-        raise Refused(f"/version.txt reads {camera['firmware']!r}, the backup receipt {backed_up.get('firmware')!r}")
+        raise Refused(
+            f"/version.txt reads {camera['firmware']!r}, the backup receipt {backed_up.get('firmware')!r}"
+        )
     try:
         before = session.read_or_none(PRELOAD_PATH, "preload-before")
     except TransportError as exc:
@@ -828,7 +990,9 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
     try:
         for key, remote in COMPANION_DESTS.items():
             expected = str(companions[key]["sha256"])
-            data = session.read_or_none(remote, f"readback-{key}", MAX_CONTROL_UPLOAD + 1)
+            data = session.read_or_none(
+                remote, f"readback-{key}", MAX_CONTROL_UPLOAD + 1
+            )
             if data is None:
                 mismatches.append(f"{remote} is missing")
             elif sha256_bytes(data) != expected:
@@ -836,10 +1000,14 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
         preload = session.read_or_none(PRELOAD_PATH, "readback-preload")
         marker = session.read_or_none(DISABLE_MARKER, "readback-marker")
     except TransportError as exc:
-        raise StateUnknown(f"read-back failed after the worker's receipt: {exc}") from exc
+        raise StateUnknown(
+            f"read-back failed after the worker's receipt: {exc}"
+        ) from exc
     expected_preload = preload_with_entry(before or b"")
     if preload != expected_preload:
-        mismatches.append(f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}")
+        mismatches.append(
+            f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}"
+        )
     if inert and marker is None:
         mismatches.append(f"{DISABLE_MARKER} is missing after an inert install")
     if not inert and marker is not None:
@@ -850,7 +1018,9 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
         "status": "installed_inert" if inert else "installed",
         "nonce": nonce,
         "camera": camera,
-        "files": {remote: companions[key]["sha256"] for key, remote in COMPANION_DESTS.items()},
+        "files": {
+            remote: companions[key]["sha256"] for key, remote in COMPANION_DESTS.items()
+        },
         "preload_before": (before or b"").decode("utf-8", "replace"),
         "preload_after": expected_preload.decode("utf-8", "replace"),
         "disable_marker": "present" if inert else "absent",
@@ -858,14 +1028,18 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
     }
 
 
-def run_uninstall(session: CameraSession, *, nonce: str, uploads: list[tuple[Path, str]]) -> dict[str, object]:
+def run_uninstall(
+    session: CameraSession, *, nonce: str, uploads: list[tuple[Path, str]]
+) -> dict[str, object]:
     """Uninstall over the debugger: marker first, own preload line only, then companions and marker."""
     try:
         camera = camera_identity(session)
     except (TransportError, RemoteFileMissing) as exc:
         raise Refused(f"could not read the camera identity: {exc}") from exc
     if camera["firmware"] != FW200_SYSTEM_VERSION:
-        raise Refused(f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}")
+        raise Refused(
+            f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}"
+        )
     try:
         before = session.read_or_none(PRELOAD_PATH, "preload-before")
     except TransportError as exc:
@@ -881,10 +1055,14 @@ def run_uninstall(session: CameraSession, *, nonce: str, uploads: list[tuple[Pat
                 mismatches.append(f"{remote} is still present")
         preload = session.read_or_none(PRELOAD_PATH, "readback-preload")
     except TransportError as exc:
-        raise StateUnknown(f"read-back failed after the worker's receipt: {exc}") from exc
+        raise StateUnknown(
+            f"read-back failed after the worker's receipt: {exc}"
+        ) from exc
     expected_preload = None if before is None else preload_without_entry(before)
     if preload != expected_preload:
-        mismatches.append(f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}")
+        mismatches.append(
+            f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}"
+        )
     if mismatches:
         raise RunFailed("read-back mismatch: " + "; ".join(mismatches))
     return {
@@ -892,7 +1070,9 @@ def run_uninstall(session: CameraSession, *, nonce: str, uploads: list[tuple[Pat
         "nonce": nonce,
         "camera": camera,
         "preload_before": None if before is None else before.decode("utf-8", "replace"),
-        "preload_after": None if expected_preload is None else expected_preload.decode("utf-8", "replace"),
+        "preload_after": None
+        if expected_preload is None
+        else expected_preload.decode("utf-8", "replace"),
         "readback_verified": True,
     }
 
@@ -902,7 +1082,9 @@ def _new_artifacts_dir(path: Path) -> Path:
     if not out.is_relative_to(PROJECT_ROOT / "artifacts"):
         raise Refused(f"--output-dir {path} must stay under artifacts/")
     if out.exists():
-        raise Refused(f"--output-dir {out} exists; a run never reuses or overwrites one")
+        raise Refused(
+            f"--output-dir {out} exists; a run never reuses or overwrites one"
+        )
     return out
 
 
@@ -919,7 +1101,12 @@ class InterruptSignals:
 
     def __init__(self) -> None:
         self.held = False
-        self._previous: list[tuple[signal.Signals, signal.Handlers | Callable[[int, FrameType | None], object] | int]] = []
+        self._previous: list[
+            tuple[
+                signal.Signals,
+                signal.Handlers | Callable[[int, FrameType | None], object] | int,
+            ]
+        ] = []
 
     def _handle(self, signum: int, _frame: FrameType | None) -> None:
         if not self.held:
@@ -972,43 +1159,66 @@ def run_debugger_mode(
     try:
         if mode == "backup-etc":
             if args.output_dir is None:
-                return refuse("--mode backup-etc requires a new --output-dir under artifacts/")
+                return refuse(
+                    "--mode backup-etc requires a new --output-dir under artifacts/"
+                )
             out_dir = _new_artifacts_dir(args.output_dir)
             plan = [
                 f"PLAN backup-etc over the USB debugger (read-only, no push and no exec) into {out_dir}",
-                "  read: debugger info and /version.txt (must be FW 2.00 " + FW200_SYSTEM_VERSION + ")",
+                "  read: debugger info and /version.txt (must be FW 2.00 "
+                + FW200_SYSTEM_VERSION
+                + ")",
                 f"  read the /etc partition twice, {ETC_PARTITION_BYTES} bytes each, limit {ETC_PARTITION_BYTES + 1}:",
                 f"    {out_dir / 'etc-backup-read1.img'} and {out_dir / 'etc-backup-read2.img'}",
-                (f"  pass only on two reads of exactly {ETC_PARTITION_BYTES} bytes with equal SHA-256; "
-                 f"receipt {out_dir / BACKUP_RECEIPT_NAME}"),
+                (
+                    f"  pass only on two reads of exactly {ETC_PARTITION_BYTES} bytes with equal SHA-256; "
+                    f"receipt {out_dir / BACKUP_RECEIPT_NAME}"
+                ),
             ]
         else:
-            default_dir = PROJECT_ROOT / "artifacts" / "a6400-sd-boot-debugger" / (
-                f"{mode}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{nonce[:8]}")
+            default_dir = (
+                PROJECT_ROOT
+                / "artifacts"
+                / "a6400-sd-boot-debugger"
+                / (f"{mode}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{nonce[:8]}")
+            )
             out_dir = _new_artifacts_dir(args.output_dir or default_dir)
             if mode == "install":
                 try:
-                    build_info = validate_sd_build(args.build, allow_arrivederci=args.allow_arrivederci)
+                    build_info = validate_sd_build(
+                        args.build, allow_arrivederci=args.allow_arrivederci
+                    )
                     check_joint_form(args.build)
                     check_tmp_bt_fit(args.build)
                 except (OSError, ValueError, KeyError) as exc:
                     raise Refused(f"build {args.build} is not usable: {exc}") from exc
                 receipt = load_backup_receipt(args.backup_receipt)
-                companions = cast("dict[str, dict[str, object]]", build_info["companions"])
-                worker = build_worker_script(mode="install", nonce=nonce, companions=companions, inert=args.inert)
+                companions = cast(
+                    "dict[str, dict[str, object]]", build_info["companions"]
+                )
+                worker = build_worker_script(
+                    mode="install", nonce=nonce, companions=companions, inert=args.inert
+                )
                 for key in ("hook", "sh", "read"):
                     data = Path(str(companions[key]["path"])).read_bytes()
                     if sha256_bytes(data) != companions[key]["sha256"]:
-                        raise Refused(f"{companions[key]['path']} changed after validation")
+                        raise Refused(
+                            f"{companions[key]['path']} changed after validation"
+                        )
                     staged.append((out_dir / f"sdboot_{nonce}_{key}", paths[key], data))
                 done_word = "INSTALLED_INERT" if args.inert else "INSTALLED"
-                state = ("created and synced first and kept (inert)" if args.inert else
-                         "created and synced first, removed after the preload is synced")
+                state = (
+                    "created and synced first and kept (inert)"
+                    if args.inert
+                    else "created and synced first, removed after the preload is synced"
+                )
                 plan = [
                     f"PLAN {'inert ' if args.inert else ''}install over the USB debugger, nonce {nonce}",
                     f"  backup receipt: {args.backup_receipt} (sha256 {receipt.get('sha256')})",
-                    ("  read first: debugger info and /version.txt must match the receipt; "
-                     f"{PRELOAD_PATH} must hold {DEBUGGER_PRELOAD_ENTRY} and nothing else but {PRELOAD_ENTRY}"),
+                    (
+                        "  read first: debugger info and /version.txt must match the receipt; "
+                        f"{PRELOAD_PATH} must hold {DEBUGGER_PRELOAD_ENTRY} and nothing else but {PRELOAD_ENTRY}"
+                    ),
                     f"  exec (stage): {stage_command(nonce)}",
                 ]
                 for (local, remote, data), key in zip(staged, ("hook", "sh", "read")):
@@ -1017,8 +1227,10 @@ def run_debugger_mode(
             else:
                 worker = build_worker_script(mode="uninstall", nonce=nonce)
                 done_word = "UNINSTALLED"
-                state = ("created and synced first; then the preload line goes, then the companions and the "
-                         "marker; mlv2_sd_strikes and mlv2_sd_boot.log stay")
+                state = (
+                    "created and synced first; then the preload line goes, then the companions and the "
+                    "marker; mlv2_sd_strikes and mlv2_sd_boot.log stay"
+                )
                 plan = [
                     f"PLAN uninstall over the USB debugger, nonce {nonce}",
                     f"  read first: debugger info and /version.txt (must be FW 2.00 {FW200_SYSTEM_VERSION})",
@@ -1026,16 +1238,23 @@ def run_debugger_mode(
                 ]
                 for remote in COMPANION_DESTS.values():
                     plan.append(f"  remove {remote}")
-            staged.append((out_dir / f"sdboot_{nonce}_worker.sh", paths["worker"], worker))
+            staged.append(
+                (out_dir / f"sdboot_{nonce}_worker.sh", paths["worker"], worker)
+            )
             plan += [
                 _file_line("worker", *staged[-1]),
                 f"  marker: {DISABLE_MARKER} is {state}",
-                (f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "
-                 f"every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"),
+                (
+                    f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "
+                    f"every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"
+                ),
                 f"  exec (launch): {launch_command(paths['worker'], nonce)}",
-                (f"  wait: read {paths['done']} every {DONE_POLL_INTERVAL_S:.0f} s for up to "
-                 f"{DONE_POLL_TIMEOUT_S:.0f} s for {done_receipt(nonce, done_word).decode('ascii').strip()}"),
-                "  read back: " + ", ".join([*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]),
+                (
+                    f"  wait: read {paths['done']} every {DONE_POLL_INTERVAL_S:.0f} s for up to "
+                    f"{DONE_POLL_TIMEOUT_S:.0f} s for {done_receipt(nonce, done_word).decode('ascii').strip()}"
+                ),
+                "  read back: "
+                + ", ".join([*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]),
                 f"  local files: {out_dir}",
             ]
     except Refused as exc:
@@ -1043,11 +1262,18 @@ def run_debugger_mode(
 
     print("\n".join(plan))
     if not args.yes:
-        print(f"{mode}: plan only; nothing was sent to the camera. Re-run with --yes to carry it out.", file=sys.stderr)
+        print(
+            f"{mode}: plan only; nothing was sent to the camera. Re-run with --yes to carry it out.",
+            file=sys.stderr,
+        )
         return RC_REFUSED
 
     uploads = [(local, remote) for local, remote, _ in staged]
-    record: dict[str, object] = {"mode": mode, "nonce": nonce, "inert": bool(args.inert)}
+    record: dict[str, object] = {
+        "mode": mode,
+        "nonce": nonce,
+        "inert": bool(args.inert),
+    }
     out_dir.mkdir(parents=True, exist_ok=False)
     with InterruptSignals() as signals:
         session: CameraSession | None = None
@@ -1055,20 +1281,32 @@ def run_debugger_mode(
             try:
                 for local, _, data in staged:
                     local.write_bytes(data)
-                transport = transport_factory(prefix) if transport_factory is not None else CommandPrefixTransport(prefix)
+                transport = (
+                    transport_factory(prefix)
+                    if transport_factory is not None
+                    else CommandPrefixTransport(prefix)
+                )
                 session = CameraSession(transport, out_dir, sleep=sleep, clock=clock)
                 if mode == "backup-etc":
                     result = run_backup_etc(session, out_dir)
                 elif mode == "install":
-                    result = run_install(session, nonce=nonce, build_info=build_info, receipt=receipt, uploads=uploads,
-                                         inert=args.inert)
+                    result = run_install(
+                        session,
+                        nonce=nonce,
+                        build_info=build_info,
+                        receipt=receipt,
+                        uploads=uploads,
+                        inert=args.inert,
+                    )
                 else:
                     result = run_uninstall(session, nonce=nonce, uploads=uploads)
                 signals.held = True
             except KeyboardInterrupt as exc:
                 if session is None or not session.stage_begun:
                     raise Refused(f"interrupted ({exc}) before the stage exec") from exc
-                raise StateUnknown(f"interrupted ({exc}) after the stage began; the worker may be running") from exc
+                raise StateUnknown(
+                    f"interrupted ({exc}) after the stage began; the worker may be running"
+                ) from exc
         except Refused as exc:
             signals.held = True
             record.update(outcome="refused", error=str(exc))
@@ -1077,16 +1315,26 @@ def run_debugger_mode(
         except (RunFailed, StateUnknown) as exc:
             signals.held = True
             unknown = isinstance(exc, StateUnknown)
-            print(f"{mode}: {'STOPPED, STATE UNKNOWN' if unknown else 'FAILED'}: {exc}", file=sys.stderr)
+            print(
+                f"{mode}: {'STOPPED, STATE UNKNOWN' if unknown else 'FAILED'}: {exc}",
+                file=sys.stderr,
+            )
             if unknown:
-                print(f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
-                      "reboot, power-cycle or pull the battery while the state is unknown.", file=sys.stderr)
+                print(
+                    f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
+                    "reboot, power-cycle or pull the battery while the state is unknown.",
+                    file=sys.stderr,
+                )
             state_lines: list[str] = []
             if mode != "backup-etc" and session is not None:
                 state_lines = read_back_state(session, signals)
                 print(f"{mode}: camera state read back now:", file=sys.stderr)
                 print("\n".join(state_lines), file=sys.stderr)
-            record.update(outcome="unknown" if unknown else "failed", error=str(exc), state=state_lines)
+            record.update(
+                outcome="unknown" if unknown else "failed",
+                error=str(exc),
+                state=state_lines,
+            )
             _write_record(out_dir, record)
             return RC_UNKNOWN if unknown else RC_FAILED
         record.update(outcome="ok", result=result)
@@ -1111,10 +1359,20 @@ def main(
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("prep-card", "dry-run", "install", "uninstall", "full-install", "full-uninstall", "backup-etc"),
+        choices=(
+            "prep-card",
+            "dry-run",
+            "install",
+            "uninstall",
+            "full-install",
+            "full-uninstall",
+            "backup-etc",
+        ),
     )
     parser.add_argument("--build", type=Path, default=DEFAULT_SD_BUILD)
-    parser.add_argument("--sd-root", type=Path, help="Mounted SD card root directory for prep-card")
+    parser.add_argument(
+        "--sd-root", type=Path, help="Mounted SD card root directory for prep-card"
+    )
     parser.add_argument("--clear-disable-markers", action="store_true")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--baseline", type=Path)
@@ -1138,8 +1396,14 @@ def main(
         "--debugger-cmd",
         help="Command prefix that runs `-m tools.camera_debugger` without a subcommand.",
     )
-    parser.add_argument("--inert", action="store_true", help="install: keep /setting/disable_sd_boot.")
-    parser.add_argument("--yes", action="store_true", help="Carry out the printed plan; without it nothing is sent.")
+    parser.add_argument(
+        "--inert", action="store_true", help="install: keep /setting/disable_sd_boot."
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Carry out the printed plan; without it nothing is sent.",
+    )
     parser.add_argument(
         "--backup-receipt",
         type=Path,
@@ -1150,8 +1414,12 @@ def main(
     if args.mode == "prep-card":
         if args.sd_root is None:
             parser.error("--mode prep-card requires --sd-root")
-        build_info = validate_sd_build(args.build, allow_arrivederci=args.allow_arrivederci)
-        res = prep_sd_card(args.sd_root, build_info, clear_disable_markers=args.clear_disable_markers)
+        build_info = validate_sd_build(
+            args.build, allow_arrivederci=args.allow_arrivederci
+        )
+        res = prep_sd_card(
+            args.sd_root, build_info, clear_disable_markers=args.clear_disable_markers
+        )
         print(json.dumps(res, indent=2))
         return 0
 
@@ -1162,9 +1430,13 @@ def main(
         if not out.is_relative_to(PROJECT_ROOT / "artifacts"):
             raise ValueError("--output-dir must stay under artifacts/")
         out.mkdir(parents=True, exist_ok=False)
-        build_info = validate_sd_build(args.build, allow_arrivederci=args.allow_arrivederci)
+        build_info = validate_sd_build(
+            args.build, allow_arrivederci=args.allow_arrivederci
+        )
         nonce = "0" * 32
-        inst_sh = build_worker_script(mode="install", nonce=nonce, companions=build_info["companions"])
+        inst_sh = build_worker_script(
+            mode="install", nonce=nonce, companions=build_info["companions"]
+        )
         uninst_sh = build_worker_script(mode="uninstall", nonce=nonce)
         (out / "install_worker.sh").write_bytes(inst_sh)
         (out / "uninstall_worker.sh").write_bytes(uninst_sh)
@@ -1177,11 +1449,17 @@ def main(
             "uninstall_script_bytes": len(uninst_sh),
             "uninstall_script_sha256": sha256_bytes(uninst_sh),
         }
-        (out / "dry-run-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (out / "dry-run-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
         print(json.dumps(manifest, indent=2))
         return 0
 
-    if not (args.owner_authorized_sd_boot and args.confirm_firmware_200 and args.permit_control_pipe):
+    if not (
+        args.owner_authorized_sd_boot
+        and args.confirm_firmware_200
+        and args.permit_control_pipe
+    ):
         print(
             f"{args.mode}: Camera entry is closed by default. Explicit --owner-authorized-sd-boot, "
             "--confirm-firmware-200, and --permit-control-pipe are required.",
@@ -1190,7 +1468,9 @@ def main(
         return 2
 
     if args.mode in DEBUGGER_MODES and args.transport == "debugger":
-        return run_debugger_mode(args, transport_factory=transport_factory, sleep=sleep, clock=clock)
+        return run_debugger_mode(
+            args, transport_factory=transport_factory, sleep=sleep, clock=clock
+        )
 
     print(
         f"{args.mode}: ILCE-6400 FW 2.00 (054C:0CA8 -> 054C:0336) physical Jiritsu deployment is not yet "
