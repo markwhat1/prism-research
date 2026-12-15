@@ -62,6 +62,7 @@ DEFAULT_IMAGES = Path("/mnt/c/a6400/flash-image/in")
 DEFAULT_OUT = Path.home() / "Claude-Code/_scratch/a6400-office/spec31/rehearsal"
 SETTING_IMAGE = "nflasha2.img"
 ETC_IMAGE = "nflasha10.img"
+# SMOD v2 header flags RELOC | AUTO_ON | SUBMENU (mlv2.h).
 WIFISYNC_AUTO_ON_FLAGS = 0x2C
 DEBUGGER_EXE = installer.DEBUGGER_EXE
 DEBUGGER_LINE = installer.DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"

@@ -509,16 +509,16 @@ class SdWorkerStrikeTests(unittest.TestCase):
                 self.addCleanup(tmp.cleanup)
                 rig = SdBootRig(Path(tmp.name), clear_secs=6, **rig_options)
                 result = self.boot(rig, **plan)
-                self.assert_start(
-                    rig, result, installs=0, log=["MLV2_SD_STAGE_FAILED"]
-                )
+                self.assert_start(rig, result, installs=0, log=["MLV2_SD_STAGE_FAILED"])
                 self.assertNotEqual(result.rc, 0)
                 self.assertEqual(rig.strikes(), b"1\n")
                 self.assertFalse(result.dirs.mods.exists())
 
     def test_the_worker_logs_exactly_the_harness_outcomes(self) -> None:
         logged = re.findall(
-            r"^[^#\n]*\bsd_log (\S+?);?(?:\s|$)", WORKER.read_text(encoding="ascii"), re.M
+            r"^[^#\n]*\bsd_log (\S+?);?(?:\s|$)",
+            WORKER.read_text(encoding="ascii"),
+            re.MULTILINE,
         )
         self.assertEqual(set(logged), set(OUTCOMES))
 
