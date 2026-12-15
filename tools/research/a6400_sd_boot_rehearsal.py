@@ -110,7 +110,8 @@ STAND_INS = (
     "the preload hook: a host model of sd_boot_hook.c's checks; the built ARM hook did not run",
     (
         "/tmp_bt: a directory with no size limit; the tmp-bt-fit step computes the peak, and counts only "
-        "the worker's files, not the firmware's"
+        "the worker's files, not the firmware's; the installer's lock sits there too, and its check that "
+        "/tmp_bt is in RAM is skipped"
     ),
     "BusyBox: the host's dash and coreutils, limited to applets the camera has",
     "the card reader and guard: scripts; the built ARM reader and guard did not run",
@@ -134,8 +135,9 @@ def sha256_file(path: Path) -> str:
 
 # Fake debugger: the command prefix the installer is given.
 
-_CAMERA_PATH = re.compile(r"(?<![\w./-])/(tmp/jiritsu|setting|etc)(?=[/\s]|$)")
-_NONCE = re.compile(r"sdboot_([0-9a-f]{32})_")
+_CAMERA_PATH = re.compile(r"(?<![\w./-])/(tmp/jiritsu|tmp_bt|setting|etc)(?=[/\s]|$)")
+_NONCE = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+_WORKER_STAT = re.compile(r"/proc/[0-9]+/stat")
 _INFO = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\n"
     "transport=usb_extcmd\ntransports=usb_extcmd,a6400_dbg\nfeature=0x23\n"
@@ -143,15 +145,17 @@ _INFO = (
 
 
 def _fake_exec(camera: Path, command: str) -> int:
-    """Run one exec on the trees. Only the installer's two commands and the runbook's are known."""
+    """Run one exec on the trees. Only the installer's own commands and the runbook's are known."""
     found = _NONCE.search(command)
-    nonce = found.group(1) if found else ""
+    nonce = found.group() if found else ""
     known = list(RUNBOOK_COMMANDS)
     if nonce:
         worker = installer.stage_paths(nonce)["worker"]
         known += [
             installer.stage_command(nonce),
             installer.launch_command(worker, nonce),
+            installer.unlock_command(nonce, claimed=True),
+            installer.unlock_command(nonce, claimed=False),
         ]
     if command not in known:
         print(f"Debugger: fake debugger refuses exec {command!r}", file=sys.stderr)
@@ -169,8 +173,12 @@ def _fake_exec(camera: Path, command: str) -> int:
         "MLV2_TEST_STAGE_DIR": str(stage),
         "MLV2_TEST_DONE_FILE": str(camera / paths["done"].lstrip("/")),
         "MLV2_TEST_OUT_LOG": str(stage / "worker.log"),
+        "MLV2_TEST_LOCK": str(camera / installer.LOCK_PATH.lstrip("/")),
     }
-    local = _CAMERA_PATH.sub(lambda m: f"{camera}/{m.group(1)}", command)
+    # This PC has no /bin/busybox: its own tools stand in, as MLV2_TEST_NO_BUSYBOX does in the worker.
+    local = _CAMERA_PATH.sub(
+        lambda m: f"{camera}/{m.group(1)}", command.replace("/bin/busybox ", "")
+    )
     # a6400_usb_debugd.c execute(): a new process group, killed if the shell or its output pipe is
     # still open after five seconds.
     proc = subprocess.Popen(
@@ -232,7 +240,12 @@ def fake_debugger(argv: list[str]) -> int:
             )
         )
         return 0
-    source = camera / args.path.lstrip("/")
+    # The installer's workers are processes of this PC, so their /proc entries are too.
+    source = (
+        Path(args.path)
+        if _WORKER_STAT.fullmatch(args.path)
+        else camera / args.path.lstrip("/")
+    )
     if not source.is_file():
         print("Debugger: Camera error -2: No such file or directory", file=sys.stderr)
         return 1
@@ -640,7 +653,12 @@ class Rehearsal:
         return out
 
     def trees(self) -> list[str]:
-        for path in (self.setting, self.etc, self.camera / "dev"):
+        for path in (
+            self.setting,
+            self.etc,
+            self.camera / "dev",
+            self.camera / "tmp_bt",
+        ):
             path.mkdir(parents=True)
         notes = self.parts.extract(self.setting, self.etc)
         for path, why in (

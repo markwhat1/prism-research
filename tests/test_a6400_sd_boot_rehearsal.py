@@ -23,6 +23,7 @@ from unittest import mock
 
 from project_paths import PROJECT_ROOT
 from tests.mlv2_sd_boot_harness import WORKER, make_card_tar
+from tools.research import a6400_sd_boot_install as installer
 from tools.research import a6400_sd_boot_rehearsal as rehearsal
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -280,6 +281,37 @@ class RehearsalTests(unittest.TestCase):
             self.rehearse()
         self.assertIn("Verdict: FAIL", self.result())
         self.assertNotIn("Verdict: PASS", self.result())
+
+    def fake_exec(self, camera: Path, command: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = rehearsal.main(["fake-debugger", str(camera), "exec", command])
+        return rc, out.getvalue()
+
+    def test_the_fake_debugger_keeps_the_lock_and_runs_only_known_commands(
+        self,
+    ) -> None:
+        camera = self.out / "camera"
+        (camera / "tmp_bt").mkdir(parents=True)
+        nonce, other = "a" * 32, "b" * 32
+        lock = camera / "tmp_bt/a6400_sdboot.lock"
+        rc, text = self.fake_exec(camera, installer.stage_command(nonce))
+        self.assertEqual((rc, text), (0, f"{installer.STAGE_TAG}:{nonce}:OK\n"))
+        self.assertEqual((lock / "nonce").read_text(encoding="ascii"), nonce + "\n")
+        # A second run gets the lock's refusal, not a stage folder.
+        _, text = self.fake_exec(camera, installer.stage_command(other))
+        self.assertTrue(text.endswith(installer.LOCKED_TAG + "\n"), text)
+        self.assertFalse((camera / f"tmp/jiritsu/sdboot_{other}_stage").exists())
+        unlock = installer.unlock_command(nonce, claimed=False)
+        for unknown in (f"rm -rf {installer.LOCK_PATH}", f"{unlock} ; echo {nonce}"):
+            with self.subTest(command=unknown):
+                rc, text = self.fake_exec(camera, unknown)
+                self.assertEqual(rc, 1)
+                self.assertIn("refuses exec", text)
+                self.assertTrue((lock / "nonce").is_file())
+        rc, text = self.fake_exec(camera, unlock)
+        self.assertEqual((rc, text), (0, f"{installer.UNLOCK_TAG}:{nonce}:OK\n"))
+        self.assertEqual(list((camera / "tmp_bt").iterdir()), [])
 
     def test_out_under_tmp_or_tracked_folders_is_refused(self) -> None:
         for bad in ("/tmp/rehearsal", str(PROJECT_ROOT / "docs" / "rehearsal")):
