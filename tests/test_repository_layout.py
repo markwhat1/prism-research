@@ -51,6 +51,7 @@ ALLOWED_ROOT_FILES = (
     "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
+    "check.toml",  # fork only (markwhat1/prism-research): /core:check config, spec #65
     "project_paths.py",
     "pyproject.toml",
     "requirements-gui.txt",

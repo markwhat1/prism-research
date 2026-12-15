@@ -22,6 +22,7 @@ tools/       research tools (python -m tools.research.<tool>), Mod Manager UI, n
 | --- | --- |
 | `README.md`, `LICENSE`, `CONTRIBUTING.md`, `AGENTS.md` | Project, licence, contributor and agent instructions |
 | `pyproject.toml`, `requirements*.txt` | Project metadata and the offline test, tool and GUI dependency sets |
+| `check.toml` | Fork only (`markwhat1/prism-research`, spec #65): the `/core:check` config; its wrappers are `scripts/spec65_*.sh` |
 | `project_paths.py` | Single root path-resolution and host-config module (see below) |
 | `.stignore` | Syncthing ignore rules for a single checkout shared across devices ([HOST_SWITCHING.md](HOST_SWITCHING.md)) |
 | `.mcp.json.example` | Portable workspace MCP server template (copy to ignored `.mcp.json`) |
