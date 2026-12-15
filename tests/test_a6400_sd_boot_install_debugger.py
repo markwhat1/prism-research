@@ -2246,6 +2246,14 @@ class DaemonExecModelTests(unittest.TestCase):
 
 
 class CommandLimitTests(unittest.TestCase):
+    def test_the_workers_use_no_grep_option_old_busybox_lacks(self) -> None:
+        # 1.16.1 rejects grep -x, which would refuse every install there; one FW 2.00 build ships 1.13.4.
+        for mode in ("uninstall", "repair-preload"):
+            script = inst6400.build_worker_script(mode=mode, nonce="a" * 32)
+            options = re.findall(rb"run_bb grep (-\S+)", script)
+            self.assertGreaterEqual(len(options), 3)
+            self.assertEqual(set(options), {b"-q"})
+
     def test_stage_and_launch_commands_fit_one_exec_frame_and_need_no_double_quotes(
         self,
     ) -> None:

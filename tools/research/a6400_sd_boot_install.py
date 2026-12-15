@@ -419,7 +419,8 @@ live_is_original() {{
 
 # Before any change: the new bytes keep the debugger's line and the live file is the one the PC read.
 check_preload_inputs() {{
-    run_bb grep -qxF '{DEBUGGER_PRELOAD_ENTRY}' "$preload_expected" || fail "expected_preload_lacks_debugger"
+    # No grep -x: BusyBox 1.16.1 has none, and one FW 2.00 build ships the older 1.13.4 (E2763).
+    run_bb grep -q '^{DEBUGGER_PRELOAD_ENTRY.replace(".", "[.]")}$' "$preload_expected" || fail "expected_preload_lacks_debugger"
     live_is_original || fail "preload_is_not_the_original"
 }}
 
