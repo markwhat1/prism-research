@@ -340,6 +340,18 @@ Neither the producer's current
 profile context, the same-value recompute behavior, nor its ordering relative to
 Sony's backup snapshot has been verified. No guessed firmware call was added.
 
+### ILCE-6400 FW 2.00 worker: strike counter and boot log
+
+`tools/native_camera/mlv2/sd_boot_ilce6400.sh` (spec markwhat1/a6400-wifi#65, decision 5) writes two files in `/setting`, its only writes outside `/tmp_bt`: `mlv2_sd_strikes` and `mlv2_sd_boot.log`, each replaced through a `.tmp` file.
+
+`mlv2_sd_strikes` holds one decimal integer and a newline. After `guard check` passes and before `guard install`, the worker reads it: a missing file counts as 0, and an unreadable, empty, malformed or out-of-range file stops the start without an install. At 2 or more it logs `MLV2_SD_STRIKE_STOP` and exits without installing. Otherwise it writes count+1 through a temporary file, rename, `sync` and read-back, and any failed step stops the start. The watch loop writes 0 the same way and logs `MLV2_SD_STRIKES_CLEARED` once the same `im.elf` (same PID and start time from `/proc/<pid>/stat`, checked every pass) has stayed up 60 s after `guard install`. If `im.elf` exits or is replaced first, the strikes stay, so two unattended failed starts in a row stop the third. The counter covers only failures after its increment: a failure in the preload, the reader, the extraction or `guard check` comes first and is not counted.
+
+Recovery after a strike stop is a supervised reset of `/setting/mlv2_sd_strikes` (write 0) once the cause is fixed. Removing and reinserting the card does not reset strikes.
+
+`mlv2_sd_boot.log` gets one `<boot id> <OUTCOME>` line per event, where OUTCOME is one of `MLV2_SD_NOT_READY`, `MLV2_SD_PACKAGE_UNAVAILABLE`, `MLV2_SD_STRIKE_STOP`, `MLV2_SD_GUARD_FAILED`, `MLV2_SD_INSTALLED`, `MLV2_SD_STRIKES_CLEARED` or `MLV2_SD_REACTIVATED`. A failed `guard install` logs `MLV2_SD_GUARD_FAILED`, never `MLV2_SD_INSTALLED`. The boot id is the first 8 characters of `/proc/sys/kernel/random/boot_id`, or `/proc/uptime`'s first field when that file cannot be read. Before an append would take the log past 8 KiB, the worker cuts it to the newest 4 KiB of complete lines. Unlike `/tmp_bt/mlv2/receipt`, which the worker's cleanup deletes on an early exit and which is lost at a battery pull, the log survives both. The receipt's contents are unchanged.
+
+`tests/mlv2_sd_boot_harness.py` runs the real worker on the host in its `MLV2_SD_HOST` mode, with fake `/setting`, `/etc`, `/tmp_bt`, `/proc` and card device roots and stand-ins for BusyBox, the reader and the guard; `tests/test_mlv2_sd_boot_strikes.py` covers the counter, the clear, the log lines and rotation. Host mode refuses to start unless every `MLV2_SD_HOST_*` override is set, and the camera hook starts the worker with `PATH` alone in its environment.
+
 ### Arrivederci trigger and backup boundary
 
 New offline disassembly receipts are under
