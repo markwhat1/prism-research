@@ -22,7 +22,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 from unittest import mock
 
 from tests.test_mlv2_sd_boot_ilce6400 import _make_fw200_sd_build
@@ -1277,7 +1277,13 @@ class RepairPreloadTests(DebuggerTestCase):
 class LockTests(DebuggerTestCase):
     """One run at a time: the lock on the camera, and the supervised step that clears it."""
 
-    UNINSTALL = ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]
+    UNINSTALL: ClassVar[list[str]] = [
+        "--mode",
+        "uninstall",
+        *OWNER,
+        *DEBUGGER,
+        "--yes",
+    ]
 
     def setUp(self) -> None:
         super().setUp()

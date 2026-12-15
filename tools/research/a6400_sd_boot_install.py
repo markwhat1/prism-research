@@ -1619,8 +1619,10 @@ def run_debugger_mode(
             if mode == "clear-lock":
                 plan = [
                     f"PLAN clear-lock over the USB debugger: take {LOCK_PATH} (RAM only) from run {lock_nonce}",
-                    f"  read first: {LOCK_NONCE_PATH} must name that run, its worker's claim and /proc entry, "
-                    f"and its receipt {stage_paths(lock_nonce)['done']}",
+                    (
+                        f"  read first: {LOCK_NONCE_PATH} must name that run, its worker's claim and /proc entry, "
+                        f"and its receipt {stage_paths(lock_nonce)['done']}"
+                    ),
                     "  stop while that worker runs; clear only if it never started or has ended",
                     f"  one exec: {unlock_command(lock_nonce, claimed=True)}",
                     f"    or, if it never started: {unlock_command(lock_nonce, claimed=False)}",
