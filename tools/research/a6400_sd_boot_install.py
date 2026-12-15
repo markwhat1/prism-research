@@ -24,6 +24,9 @@ Modes:
   - ``clear-lock --lock-nonce NONCE`` with ``--transport debugger``: every mode that writes holds one
     lock on the camera, in RAM. A worker gives it up after its receipt; one that died leaves it.
     This supervised step takes it from the named run, and refuses while that run's worker is alive.
+  - ``repair-preload --preload-copy FILE --preload-sha256 HEX`` with ``--transport debugger``: puts
+    the original ``/etc/ld.so.preload`` an install saved back over a damaged, empty or missing one.
+    ``uninstall`` refuses such a preload. It writes nothing else.
 
 The debugger transport stays in Python: it is glue around the Python ``tools.camera_debugger``
 client and this installer (``tools/AGENTS.md``).
@@ -69,7 +72,13 @@ SHIM_CAVE_START = 0x05662000
 SHIM_CAVE_END = 0x05663000
 
 # Debugger transport (spec #65): the only camera modes that may use it.
-DEBUGGER_MODES = ("install", "uninstall", "backup-etc", "clear-lock")
+DEBUGGER_MODES = (
+    "install",
+    "uninstall",
+    "backup-etc",
+    "clear-lock",
+    "repair-preload",
+)
 DEBUGGER_PRELOAD_ENTRY = "/setting/usb_debug_launcher.so"
 PRELOAD_PATH = "/etc/ld.so.preload"
 STOCK_BAK_PATH = "/etc/ld.so.preload.stock_bak"
@@ -291,14 +300,28 @@ def build_worker_script(
     ``clear-lock`` can tell a worker that never started, runs or ended. It gives the lock up itself,
     as its last act, once its receipt is written; a worker that dies leaves the lock behind.
     Temporary files carry the nonce; uninstall removes the ones of every earlier run.
+
+    ``repair-preload`` publishes the staged bytes and touches nothing else. It alone takes a live
+    preload that is missing: then the PC stages no original, and the file must still be missing. It
+    needs only ``/etc`` mounted, so damage elsewhere does not stop the repair.
     """
     if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("Worker nonce must be 32 lowercase hex characters")
-    if mode not in ("install", "uninstall"):
+    if mode not in ("install", "uninstall", "repair-preload"):
         raise ValueError(f"Unsupported worker mode: {mode!r}")
     if inert and mode != "install":
         raise ValueError("inert applies only to the install worker")
 
+    if mode == "repair-preload":
+        setting_mount = folder_checks = ""
+        missing_original = '[ ! -e "$preload" ]'
+    else:
+        setting_mount = """
+    run_bb grep -q ' /setting vfat rw[, ]' /proc/mounts || fail "setting_not_mounted_rw\""""
+        folder_checks = """
+[ -f "$SETTING_ROOT/Backup.bin" ] || fail "setting_backup_bin_missing"
+[ -f "$ETC_ROOT/toprc" ] || fail "etc_toprc_missing\""""
+        missing_original = "return 1"
     paths = stage_paths(nonce)
     stage_dir = paths["dir"]
     done_path = paths["done"]
@@ -371,12 +394,9 @@ claim_lock() {{
 claim_lock
 
 if [ -z "${{MLV2_TEST_SKIP_MOUNT_CHECK:-}}" ]; then
-    run_bb grep -q ' /tmp_bt tmpfs rw[, ]' /proc/mounts || fail "lock_not_in_ram"
-    run_bb grep -q ' /setting vfat rw[, ]' /proc/mounts || fail "setting_not_mounted_rw"
+    run_bb grep -q ' /tmp_bt tmpfs rw[, ]' /proc/mounts || fail "lock_not_in_ram"{setting_mount}
     run_bb grep -q ' /etc vfat rw[, ]' /proc/mounts || fail "etc_not_mounted_rw"
-fi
-[ -f "$SETTING_ROOT/Backup.bin" ] || fail "setting_backup_bin_missing"
-[ -f "$ETC_ROOT/toprc" ] || fail "etc_toprc_missing"
+fi{folder_checks}
 
 # The hook stays inert while this marker exists (sd_boot_hook.c: access F_OK).
 publish_marker() {{
@@ -391,11 +411,15 @@ preload_original="$STAGE_DIR/sdboot_{nonce}_preload_original"
 preload_expected="$STAGE_DIR/sdboot_{nonce}_preload_expected"
 preload_new="$preload.$new"
 same_bytes() {{ run_bb cmp -s "$1" "$2"; }}
+live_is_original() {{
+    if [ ! -e "$preload_original" ]; then {missing_original}; return; fi
+    same_bytes "$preload_original" "$preload"
+}}
 
 # Before any change: the new bytes keep the debugger's line and the live file is the one the PC read.
 check_preload_inputs() {{
     run_bb grep -qxF '{DEBUGGER_PRELOAD_ENTRY}' "$preload_expected" || fail "expected_preload_lacks_debugger"
-    same_bytes "$preload_original" "$preload" || fail "preload_is_not_the_original"
+    live_is_original || fail "preload_is_not_the_original"
 }}
 
 # The live file is replaced only by a rename of a candidate that was compared and synced.
@@ -405,7 +429,7 @@ publish_preload() {{
         same_bytes "$preload_expected" "$preload_new" || fail "preload_candidate_mismatch"
         run_bb sync || fail "preload_candidate_sync_failed"
         holds_lock || fail "lock_lost_before_rename"
-        same_bytes "$preload_original" "$preload" || fail "preload_changed_before_rename"
+        live_is_original || fail "preload_changed_before_rename"
         run_bb mv -f "$preload_new" "$preload" || fail "mv_preload_failed"
     fi
     same_bytes "$preload_expected" "$preload" || fail "verify_preload_failed"
@@ -471,6 +495,12 @@ fi
 publish_preload
 {marker_tail}
 finish "{DONE_TAG}:{nonce}:{done_word}"
+"""
+    elif mode == "repair-preload":
+        body = f"""
+check_preload_inputs
+publish_preload
+finish "{DONE_TAG}:{nonce}:PRELOAD_REPAIRED"
 """
     else:
         body = f"""
@@ -551,7 +581,8 @@ def launch_command(worker: str, nonce: str) -> str:
 
 
 def done_receipt(nonce: str, word: str) -> bytes:
-    """The exact done-file bytes of a successful worker run (``INSTALLED``, ``INSTALLED_INERT``, ``UNINSTALLED``)."""
+    """The exact done-file bytes of a successful worker run (``INSTALLED``, ``INSTALLED_INERT``, ``UNINSTALLED``
+    or ``PRELOAD_REPAIRED``)."""
     return f"{DONE_TAG}:{nonce}:{word}\n".encode("ascii")
 
 
@@ -943,21 +974,47 @@ def load_backup_receipt(path: Path | None) -> dict[str, object]:
 
 
 def stage_preload(
-    session: CameraSession, nonce: str, original: bytes, expected: bytes
+    session: CameraSession, nonce: str, original: bytes | None, expected: bytes
 ) -> list[tuple[Path, str]]:
-    """Save the preload this run read and the exact bytes it publishes; returns their uploads."""
+    """Save the preload this run read (None: there is none) and the exact bytes it publishes; returns their uploads."""
     problems = preload_debugger_problems(expected)
     if problems:
         raise Refused("the new preload bytes are not usable: " + "; ".join(problems))
     uploads = []
     for key, data in (("preload_original", original), ("preload_expected", expected)):
+        if data is None:
+            continue
         local = session.workdir / f"sdboot_{nonce}_{key}"
         local.write_bytes(data)
         uploads.append((local, stage_paths(nonce)[key]))
-    print(
-        f"original {PRELOAD_PATH} saved as {uploads[0][0]} ({len(original)} bytes, sha256 {sha256_bytes(original)})"
-    )
+        if key == "preload_original":
+            print(
+                f"original {PRELOAD_PATH} saved as {local} ({len(data)} bytes, sha256 {sha256_bytes(data)})"
+            )
     return uploads
+
+
+def load_saved_preload(path: Path | None, sha256: str | None) -> bytes:
+    """The bytes ``repair-preload`` publishes: a saved original, checked against its recorded SHA-256."""
+    if path is None or sha256 is None:
+        raise Refused(
+            "repair-preload needs --preload-copy and --preload-sha256: the original an install saved, "
+            "and its SHA-256 as that run printed it"
+        )
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise Refused(f"cannot read the saved preload {path}: {exc}") from exc
+    if sha256_bytes(data) != sha256.lower():
+        raise Refused(f"{path} has sha256 {sha256_bytes(data)}, not {sha256}")
+    problems = preload_install_problems(data)
+    if PRELOAD_ENTRY.encode("ascii") in data.split(b"\n"):
+        problems.append(
+            f"it holds {PRELOAD_ENTRY}, so it was saved after an install; use the copy from before the first one"
+        )
+    if problems:
+        raise Refused(f"the saved preload {path} is not usable: " + "; ".join(problems))
+    return data
 
 
 def lock_holder(session: CameraSession) -> str | None:
@@ -1234,7 +1291,10 @@ def run_uninstall(
         raise Refused(f"could not read {PRELOAD_PATH}: {exc}") from exc
     problems = preload_debugger_problems(before)
     if before is None or problems:
-        raise Refused("; ".join(problems))
+        raise Refused(
+            "; ".join(problems)
+            + ". Put the saved original back with --mode repair-preload first"
+        )
     expected_preload = preload_without_entry(before)
 
     _stage_and_launch(
@@ -1267,6 +1327,58 @@ def run_uninstall(
         "preload_before": before.decode("utf-8", "replace"),
         "preload_before_sha256": sha256_bytes(before),
         "preload_after": expected_preload.decode("utf-8", "replace"),
+        "readback_verified": True,
+    }
+
+
+def run_repair_preload(
+    session: CameraSession,
+    *,
+    nonce: str,
+    saved: bytes,
+    uploads: list[tuple[Path, str]],
+) -> dict[str, object]:
+    """Put the saved original preload back over whatever the camera has now, a missing file included."""
+    try:
+        camera = camera_identity(session)
+    except (TransportError, RemoteFileMissing) as exc:
+        raise Refused(f"could not read the camera identity: {exc}") from exc
+    if camera["firmware"] != FW200_SYSTEM_VERSION:
+        raise Refused(
+            f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}"
+        )
+    try:
+        before = session.read_or_none(PRELOAD_PATH, "preload-before")
+    except TransportError as exc:
+        raise Refused(f"could not read {PRELOAD_PATH}: {exc}") from exc
+    if before is not None and len(before) >= SMALL_READ_LIMIT:
+        raise Refused(
+            f"{PRELOAD_PATH} reached the {SMALL_READ_LIMIT}-byte read limit, so it was not read whole"
+        )
+
+    _stage_and_launch(
+        session, nonce, stage_preload(session, nonce, before, saved) + uploads
+    )
+    wait_for_done(session, nonce, "PRELOAD_REPAIRED")
+
+    try:
+        preload = session.read_or_none(PRELOAD_PATH, "readback-preload")
+    except TransportError as exc:
+        raise StateUnknown(
+            f"read-back failed after the worker's receipt: {exc}"
+        ) from exc
+    if preload != saved:
+        raise RunFailed(
+            f"read-back mismatch: {PRELOAD_PATH} reads {preload!r}, expected {saved!r}"
+        )
+    return {
+        "status": "preload_repaired",
+        "nonce": nonce,
+        "camera": camera,
+        "preload_before": None if before is None else before.decode("utf-8", "replace"),
+        "preload_after": saved.decode("utf-8", "replace"),
+        "preload_after_sha256": sha256_bytes(saved),
+        "changed": before != saved,
         "readback_verified": True,
     }
 
@@ -1447,8 +1559,15 @@ def run_debugger_mode(
             "--mode clear-lock needs --lock-nonce, the 32-character nonce of the run whose lock it clears"
         )
 
+    if (args.preload_copy or args.preload_sha256) and mode != "repair-preload":
+        return refuse(
+            "--preload-copy and --preload-sha256 apply only to --mode repair-preload"
+        )
+
     nonce = uuid.uuid4().hex
     paths = stage_paths(nonce)
+    worker = saved_preload = b""
+    done_word = state = ""
     staged: list[tuple[Path, str, bytes]] = []
     build_info: dict[str, object] = {}
     receipt: dict[str, object] = {}
@@ -1479,6 +1598,10 @@ def run_debugger_mode(
                 / (f"{mode}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{nonce[:8]}")
             )
             out_dir = _new_artifacts_dir(args.output_dir or default_dir)
+            preload_change = (
+                f"{'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; every other byte stays, "
+                f"{DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"
+            )
             if mode == "clear-lock":
                 plan = [
                     f"PLAN clear-lock over the USB debugger: take {LOCK_PATH} (RAM only) from run {lock_nonce}",
@@ -1531,6 +1654,25 @@ def run_debugger_mode(
                 for (local, remote, data), key in zip(staged, ("hook", "sh", "read")):
                     plan.append(_file_line(key, local, remote, data))
                     plan.append(f"    installed as {COMPANION_DESTS[key]}")
+            elif mode == "repair-preload":
+                saved_preload = load_saved_preload(
+                    args.preload_copy, args.preload_sha256
+                )
+                worker = build_worker_script(mode=mode, nonce=nonce)
+                done_word = "PRELOAD_REPAIRED"
+                state = "not touched, and neither are the companions: only the preload is written"
+                preload_change = (
+                    f"becomes exactly {args.preload_copy} ({len(saved_preload)} bytes, "
+                    f"sha256 {sha256_bytes(saved_preload)}): {saved_preload!r}"
+                )
+                plan = [
+                    f"PLAN repair-preload over the USB debugger, nonce {nonce}",
+                    (
+                        f"  read first: debugger info and /version.txt (must be FW 2.00 {FW200_SYSTEM_VERSION}), and "
+                        f"{PRELOAD_PATH}, which may be damaged, empty or missing"
+                    ),
+                    f"  exec (stage): {stage_command(nonce)}",
+                ]
             else:
                 worker = build_worker_script(mode="uninstall", nonce=nonce)
                 done_word = "UNINSTALLED"
@@ -1560,10 +1702,7 @@ def run_debugger_mode(
                     ),
                     f"  lock: the stage exec takes {LOCK_PATH}; the worker gives it up after its receipt",
                     f"  marker: {DISABLE_MARKER} is {state}",
-                    (
-                        f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "
-                        f"every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; {STOCK_BAK_PATH} is never removed"
-                    ),
+                    f"  preload: {PRELOAD_PATH} {preload_change}",
                     f"  exec (launch): {launch_command(paths['worker'], nonce)}",
                     (
                         f"  wait: read {paths['done']} every {DONE_POLL_INTERVAL_S:.0f} s for up to "
@@ -1571,7 +1710,9 @@ def run_debugger_mode(
                     ),
                     "  read back: "
                     + ", ".join(
-                        [*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]
+                        [PRELOAD_PATH]
+                        if mode == "repair-preload"
+                        else [*COMPANION_DESTS.values(), PRELOAD_PATH, DISABLE_MARKER]
                     ),
                     f"  local files: {out_dir}",
                 ]
@@ -1617,6 +1758,10 @@ def run_debugger_mode(
                         receipt=receipt,
                         uploads=uploads,
                         inert=args.inert,
+                    )
+                elif mode == "repair-preload":
+                    result = run_repair_preload(
+                        session, nonce=nonce, saved=saved_preload, uploads=uploads
                     )
                 else:
                     result = run_uninstall(session, nonce=nonce, uploads=uploads)
@@ -1706,6 +1851,7 @@ def main(
             "full-uninstall",
             "backup-etc",
             "clear-lock",
+            "repair-preload",
         ),
     )
     parser.add_argument("--build", type=Path, default=DEFAULT_SD_BUILD)
@@ -1751,6 +1897,16 @@ def main(
     parser.add_argument(
         "--lock-nonce",
         help="clear-lock: the nonce of the run that holds the installer lock, as its output names it.",
+    )
+    parser.add_argument(
+        "--preload-copy",
+        type=Path,
+        help="repair-preload: the original ld.so.preload an install saved in its output folder "
+        "(sdboot_NONCE_preload_original).",
+    )
+    parser.add_argument(
+        "--preload-sha256",
+        help="repair-preload: the SHA-256 that install printed for that file.",
     )
     args = parser.parse_args(argv)
 

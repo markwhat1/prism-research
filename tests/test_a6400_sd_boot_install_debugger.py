@@ -987,6 +987,154 @@ class InstallOverDebuggerTests(DebuggerTestCase):
 
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class RepairPreloadTests(DebuggerTestCase):
+    """The saved original preload goes back over a damaged one, and nothing else changes."""
+
+    ORIGINAL = LAUNCHER_LINE + b"\n\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.preload = self.camera.root / "etc/ld.so.preload"
+        self.copy = self.tmp / "saved_preload"
+        self.copy.write_bytes(self.ORIGINAL)
+
+    def repair(
+        self, *extra: str, sha256: str | None = None, yes: bool = True
+    ) -> tuple[int, str, str]:
+        return self.run_main(
+            [
+                "--mode",
+                "repair-preload",
+                *OWNER,
+                *DEBUGGER,
+                "--preload-copy",
+                str(self.copy),
+                "--preload-sha256",
+                sha256 or hashlib.sha256(self.copy.read_bytes()).hexdigest(),
+                *extra,
+                *(["--yes"] if yes else []),
+            ]
+        )
+
+    def set_preload(self, content: bytes | None) -> None:
+        self.preload.unlink(missing_ok=True)
+        if content is not None:
+            self.preload.write_bytes(content)
+
+    def other_files(self) -> dict[str, bytes]:
+        return {
+            str(path): path.read_bytes()
+            for sub in ("setting", "etc")
+            for path in (self.camera.root / sub).iterdir()
+            if path != self.preload
+        }
+
+    def test_every_damaged_preload_becomes_the_saved_original(self) -> None:
+        # Even a camera that lost the files the install looks for can be repaired.
+        (self.camera.root / "setting/Backup.bin").unlink()
+        (self.camera.root / "etc/toprc").unlink()
+        others = self.other_files()
+        for name, content in {
+            "missing": None,
+            "empty": b"",
+            "only-ours": OUR_LINE + b"\n",
+            "garbage": b"\0\xff" * 600,
+            "installed": LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
+            "already right": self.ORIGINAL,
+        }.items():
+            with self.subTest(name):
+                self.set_preload(content)
+                rc, out, err = self.repair()
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.preload.read_bytes(), self.ORIGINAL)
+                self.assertEqual(self.other_files(), others)
+                result = json.loads(out[out.index('{\n  "status"') :])
+                self.assertEqual(result["status"], "preload_repaired")
+                self.assertEqual(result["changed"], content != self.ORIGINAL)
+                self.assertFalse(self.camera.cam(LOCK).exists())
+
+    def test_a_live_file_that_changed_or_appeared_is_left_alone(self) -> None:
+        for before, changed in ((None, b"new\n"), (b"", b"new\n"), (b"x\n", None)):
+            with self.subTest(before=before):
+                self.set_preload(before)
+
+                def change_first(
+                    worker: str, nonce: str, content: bytes | None = changed
+                ) -> None:
+                    self.set_preload(content)
+                    self.camera.run_worker(worker, nonce)
+
+                self.camera.on_launch = change_first
+                rc, _, err = self.repair()
+                self.assertEqual(rc, inst6400.RC_FAILED)
+                self.assertIn("preload_is_not_the_original", err)
+                self.assertEqual(
+                    self.preload.read_bytes() if self.preload.exists() else None,
+                    changed,
+                )
+
+    def test_an_unusable_copy_is_refused_before_any_call(self) -> None:
+        self.set_preload(b"")
+        right = hashlib.sha256(self.ORIGINAL).hexdigest()
+        self.assertEqual(self.repair(sha256="0" * 64)[0], inst6400.RC_REFUSED)
+        for content in (
+            b"",
+            OUR_LINE + b"\n",
+            LAUNCHER_LINE + b"\r\n",
+            LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
+            LAUNCHER_LINE + b"\n/setting/other_lib.so\n",
+        ):
+            with self.subTest(content):
+                self.copy.write_bytes(content)
+                self.assertEqual(self.repair()[0], inst6400.RC_REFUSED)
+        self.copy.unlink()
+        self.assertEqual(self.repair(sha256=right)[0], inst6400.RC_REFUSED)
+        argv = ["--mode", "repair-preload", *OWNER, *DEBUGGER, "--yes"]
+        self.assertEqual(self.run_main(argv)[0], inst6400.RC_REFUSED)
+        self.assertEqual(self.camera.calls, [])
+        self.assertEqual(self.preload.read_bytes(), b"")
+
+    def test_the_copy_an_install_saved_repairs_the_camera(self) -> None:
+        self.set_preload(self.ORIGINAL)
+        rc, out, err = self.run_main(
+            self.install_argv(self.take_backup(), "--inert", "--yes")
+        )
+        self.assertEqual(rc, 0, err)
+        saved = re.search(
+            r"^original \S+ saved as (\S+) \(\d+ bytes, sha256 ([0-9a-f]{64})\)$",
+            out,
+            re.MULTILINE,
+        )
+        assert saved is not None
+        self.copy = Path(saved.group(1))
+        self.set_preload(b"")
+        rc, _, err = self.run_main(["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"])
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("repair-preload", err)
+        rc, _, err = self.repair(sha256=saved.group(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.preload.read_bytes(), self.ORIGINAL)
+        rc, _, err = self.run_main(["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.preload.read_bytes(), self.ORIGINAL)
+
+    def test_the_repair_takes_the_same_lock_and_needs_yes(self) -> None:
+        self.set_preload(b"")
+        rc, out, err = self.repair(yes=False)
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("plan only", err)
+        self.assertIn("PLAN repair-preload", out)
+        self.assertEqual(self.camera.calls, [])
+        lock = self.camera.cam(LOCK)
+        lock.mkdir()
+        (lock / "nonce").write_text("a" * 32 + "\n", encoding="ascii")
+        rc, _, err = self.repair()
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("a" * 32, err)
+        self.assertEqual(self.preload.read_bytes(), b"")
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
 class LockTests(DebuggerTestCase):
     """One run at a time: the lock on the camera, and the supervised step that clears it."""
 
@@ -1457,9 +1605,9 @@ class WorkerHostTests(unittest.TestCase):
         preload = root / "etc/ld.so.preload"
         original = preload.read_bytes()
         change = (
-            inst6400.preload_without_entry
-            if b":UNINSTALLED" in script
-            else inst6400.preload_with_entry
+            inst6400.preload_with_entry
+            if b":INSTALLED" in script
+            else inst6400.preload_without_entry
         )
         for key, data in (("original", original), ("expected", change(original))):
             (root / f"stage/sdboot_{self.NONCE}_preload_{key}").write_bytes(data)
@@ -1738,6 +1886,10 @@ class WorkerHostTests(unittest.TestCase):
             "install": (self.install_script(inert=True), LAUNCHER_LINE + b"\n"),
             "uninstall": (
                 inst6400.build_worker_script(mode="uninstall", nonce=self.NONCE),
+                LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
+            ),
+            "repair-preload": (
+                inst6400.build_worker_script(mode="repair-preload", nonce=self.NONCE),
                 LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
             ),
         }
