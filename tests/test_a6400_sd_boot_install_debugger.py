@@ -50,7 +50,7 @@ INFO_TEXT = (
     "transports=usb_extcmd,a6400_dbg\nfeature=0x23\nexec_timeout_ms=5000\nmax_data=4064\n"
 )
 HAVE_SH = os.name != "nt" and all(
-    shutil.which(tool) for tool in ("sh", "sha1sum", "sha256sum", "cut")
+    shutil.which(tool) for tool in ("sh", "sha1sum", "sha256sum", "cut", "cmp")
 )
 STAGE_RE = re.compile(
     r"mkdir -p /tmp/jiritsu && mkdir (?P<dir>/tmp/jiritsu/sdboot_(?P<nonce>[0-9a-f]{32})_stage)"
@@ -538,7 +538,16 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         pushes = [index for index, call in enumerate(calls) if call[0] == "push"]
         self.assertEqual(
             [calls[index][1] for index in pushes],
-            [f"{stage['dir']}/sdboot_{nonce}_{key}" for key in ("hook", "sh", "read")]
+            [
+                f"{stage['dir']}/sdboot_{nonce}_{key}"
+                for key in (
+                    "preload_original",
+                    "preload_expected",
+                    "hook",
+                    "sh",
+                    "read",
+                )
+            ]
             + [launch["worker"]],
         )
         self.assertTrue(execs[0] < min(pushes) and max(pushes) < execs[1])
@@ -864,7 +873,54 @@ class InstallOverDebuggerTests(DebuggerTestCase):
             self.assertNotIn(name, files)
         self.assertIn("usb_debug_launcher.so", files)
         self.assertEqual(len(self.camera.ops("exec")), 2)
-        self.assertEqual(len(self.camera.ops("push")), 1)
+        self.assertEqual(len(self.camera.ops("push")), 3)
+
+    def test_uninstall_is_refused_unless_the_preload_starts_the_debugger(self) -> None:
+        preload = self.camera.root / "etc/ld.so.preload"
+        for name, content in {
+            "missing": None,
+            "empty": b"",
+            "only-ours": OUR_LINE + b"\n",
+            "crlf": LAUNCHER_LINE + b"\r\n" + OUR_LINE + b"\n",
+        }.items():
+            with self.subTest(name):
+                self.camera.calls.clear()
+                preload.unlink(missing_ok=True)
+                if content is not None:
+                    preload.write_bytes(content)
+                rc, out, err = self.run_main(
+                    ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]
+                )
+                self.assertEqual(rc, inst6400.RC_REFUSED)
+                self.assertIn("/etc/ld.so.preload", err)
+                self.assertNotIn('"uninstalled"', out)
+                self.assertEqual(self.camera.ops("exec"), [])
+                self.assertEqual(
+                    preload.read_bytes() if preload.exists() else None, content
+                )
+
+    def test_a_preload_that_changed_after_the_pc_read_it_is_left_alone(self) -> None:
+        receipt = self.take_backup()
+        preload = self.camera.root / "etc/ld.so.preload"
+        changed = LAUNCHER_LINE + b"\n/setting/someone_else.so\n"
+
+        def change_first(worker: str, nonce: str) -> None:
+            preload.write_bytes(changed)
+            self.camera.run_worker(worker, nonce)
+
+        self.camera.on_launch = change_first
+        for mode, argv in (
+            ("install", self.install_argv(receipt, "--yes")),
+            ("uninstall", ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]),
+        ):
+            with self.subTest(mode):
+                preload.write_bytes(LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n")
+                before = setting_files(self.camera.root)
+                rc, _, err = self.run_main(argv)
+                self.assertEqual(rc, inst6400.RC_FAILED)
+                self.assertIn("preload_is_not_the_original", err)
+                self.assertEqual(preload.read_bytes(), changed)
+                self.assertEqual(setting_files(self.camera.root), before)
 
     def test_uninstall_on_another_firmware_is_refused_before_anything_is_sent(
         self,
@@ -1010,6 +1066,12 @@ class WorkerHostTests(unittest.TestCase):
         self.companions = companions_of(build)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
+        # With FI_SHORT_CP set, a copy into /etc loses its last byte and still reports success.
+        short_cp = (
+            'if [ -n "${FI_SHORT_CP:-}" ]; then case "$3" in */etc/*)\n'
+            f'    {shutil.which("head", path=SYSTEM_BIN_PATH)} -c -1 "$2" > "$3"; exit 0;;\n'
+            "esac; fi\n"
+        )
         for name in MUTATORS:
             # The system binary itself: a shell's PATH may start with a wrapper (an rm guard) that
             # re-execs the next `rm` on PATH, which here would be this wrapper again.
@@ -1024,10 +1086,22 @@ class WorkerHostTests(unittest.TestCase):
                 'echo "$n" > "$FI_COUNTER"\n'
                 f'echo "$n {name} $*" >> "$FI_LOG"\n'
                 'if [ "$n" = "$FI_FAIL_AT" ]; then exit 1; fi\n'
-                f"{tail}\n",
+                f"{short_cp if name == 'cp' else ''}{tail}\n",
                 encoding="ascii",
             )
             wrapper.chmod(0o755)
+        # cmp fails its FI_CMP_FAIL_AT-th call, as it does when a file cannot be read.
+        cmp = self.bin / "cmp"
+        cmp.write_text(
+            "#!/bin/sh\n"
+            'n=$(cat "$FI_CMP_COUNTER")\n'
+            "n=$((n + 1))\n"
+            'echo "$n" > "$FI_CMP_COUNTER"\n'
+            'if [ "$n" = "${FI_CMP_FAIL_AT:-0}" ]; then exit 2; fi\n'
+            f'exec {shutil.which("cmp", path=SYSTEM_BIN_PATH)} "$@"\n',
+            encoding="ascii",
+        )
+        cmp.chmod(0o755)
         self.runs = 0
 
     def companion_data(self) -> dict[str, bytes]:
@@ -1059,11 +1133,32 @@ class WorkerHostTests(unittest.TestCase):
                 (root / inst6400.COMPANION_DESTS[key].lstrip("/")).write_bytes(data)
         return root
 
+    def stage_preload(self, script: bytes, root: Path) -> None:
+        """Stage the live preload and the bytes to publish, as the PC does before the launch."""
+        preload = root / "etc/ld.so.preload"
+        original = preload.read_bytes()
+        change = (
+            inst6400.preload_without_entry
+            if b":UNINSTALLED" in script
+            else inst6400.preload_with_entry
+        )
+        for key, data in (("original", original), ("expected", change(original))):
+            (root / f"stage/sdboot_{self.NONCE}_preload_{key}").write_bytes(data)
+
     def run_worker(
-        self, script: bytes, root: Path, fail_at: int = 0
+        self,
+        script: bytes,
+        root: Path,
+        fail_at: int = 0,
+        *,
+        stage_preload: bool = True,
+        **faults: str,
     ) -> tuple[int, bytes | None, str]:
         """Run ``script`` on ``root``; returns (mutating calls made, done file bytes, call log)."""
+        if stage_preload:
+            self.stage_preload(script, root)
         stage = root / "stage"
+        (root / "fi-cmp-counter").write_text("0", encoding="ascii")
         done = root / f"done-{self.runs}-{fail_at}"
         counter = root / "fi-counter"
         log = root / "fi-log"
@@ -1076,6 +1171,8 @@ class WorkerHostTests(unittest.TestCase):
             FI_COUNTER=str(counter),
             FI_LOG=str(log),
             FI_FAIL_AT=str(fail_at),
+            FI_CMP_COUNTER=str(root / "fi-cmp-counter"),
+            **faults,
         )
         subprocess.run(
             ["sh", str(stage / "worker.sh")], env=env, check=False, timeout=60
@@ -1242,6 +1339,7 @@ class WorkerHostTests(unittest.TestCase):
                 launcher + b"\n/setting/x.so",
             ),
             (b"\n" + OUR_LINE + b"\n\n" + launcher, b"\n\n" + launcher),
+            (launcher + b"\n", launcher + b"\n"),
         ]:
             with self.subTest(uninstall=before):
                 root = self.tree(before, installed=True)
@@ -1295,6 +1393,100 @@ class WorkerHostTests(unittest.TestCase):
                     "disable_sd_boot",
                 ):
                     self.assertNotIn(name, files)
+
+    def worker_cases(self) -> dict[str, tuple[bytes, bytes]]:
+        """Each worker with the preload it starts from."""
+        return {
+            "install": (self.install_script(inert=True), LAUNCHER_LINE + b"\n"),
+            "uninstall": (
+                inst6400.build_worker_script(mode="uninstall", nonce=self.NONCE),
+                LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
+            ),
+        }
+
+    def assert_stopped_with_live_preload(
+        self, root: Path, done: bytes | None, live: bytes
+    ) -> None:
+        assert done is not None
+        self.assertTrue(done.startswith(b"__A6400_SDBOOT_FAIL__:"), done)
+        self.assertEqual((root / "etc/ld.so.preload").read_bytes(), live)
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0, "root reads every file"
+    )
+    def test_a_preload_that_cannot_be_read_is_never_replaced(self) -> None:
+        for mode, (script, before) in self.worker_cases().items():
+            with self.subTest(mode):
+                # The old install stopped at its backup copy unless a backup was there already.
+                root = self.tree(
+                    before,
+                    stock_bak=LAUNCHER_LINE + b"\n",
+                    installed=mode == "uninstall",
+                )
+                self.stage_preload(script, root)
+                live = root / "etc/ld.so.preload"
+                live.chmod(0)
+                _, done, _ = self.run_worker(script, root, stage_preload=False)
+                live.chmod(0o644)
+                self.assert_stopped_with_live_preload(root, done, before)
+
+    def test_every_failed_comparison_stops_and_before_the_rename_the_live_file_stays(
+        self,
+    ) -> None:
+        for mode, (script, before) in self.worker_cases().items():
+            renamed = 0
+            for fail_at in itertools.count(1):
+                root = self.tree(before, installed=mode == "uninstall")
+                _, done, log = self.run_worker(
+                    script, root, FI_CMP_FAIL_AT=str(fail_at)
+                )
+                made = int((root / "fi-cmp-counter").read_text(encoding="ascii"))
+                if made < fail_at:
+                    break
+                live = (root / "etc/ld.so.preload").read_bytes()
+                with self.subTest(mode, fail_at=fail_at):
+                    if re.search(
+                        r" mv -f \S*ld\.so\.preload\.\S*new \S*ld\.so\.preload$",
+                        log,
+                        re.MULTILINE,
+                    ):
+                        renamed += 1
+                    else:
+                        self.assertEqual(live, before)
+                    if made == fail_at:  # it stopped there
+                        assert done is not None
+                        self.assertTrue(done.startswith(b"__A6400_SDBOOT_FAIL__:"))
+                    self.assertIn(LAUNCHER_LINE, live.split(b"\n"))
+            # Two calls reach the rename: the original-equals-expected shortcut and the last check.
+            self.assertEqual(renamed, 2, mode)
+
+    def test_a_short_write_in_etc_stops_before_the_rename(self) -> None:
+        for mode, (script, before) in self.worker_cases().items():
+            for stock_bak in (None, LAUNCHER_LINE + b"\n"):
+                with self.subTest(mode, stock_bak=stock_bak):
+                    root = self.tree(
+                        before, stock_bak=stock_bak, installed=mode == "uninstall"
+                    )
+                    _, done, _ = self.run_worker(script, root, FI_SHORT_CP="1")
+                    self.assert_stopped_with_live_preload(root, done, before)
+                    kept = root / "etc/ld.so.preload.stock_bak"
+                    self.assertEqual(
+                        kept.read_bytes() if kept.exists() else None, stock_bak
+                    )
+
+    def test_new_bytes_without_the_debugger_line_are_never_published(self) -> None:
+        for mode, (script, before) in self.worker_cases().items():
+            for expected in (b"", OUR_LINE + b"\n", None):
+                with self.subTest(mode, expected=expected):
+                    root = self.tree(before, installed=mode == "uninstall")
+                    self.stage_preload(script, root)
+                    staged = root / f"stage/sdboot_{self.NONCE}_preload_expected"
+                    staged.unlink()
+                    if expected is not None:
+                        staged.write_bytes(expected)
+                    _, done, _ = self.run_worker(script, root, stage_preload=False)
+                    self.assert_stopped_with_live_preload(root, done, before)
+                    self.assertFalse((root / "setting/disable_sd_boot").exists())
 
 
 # a6400_usb_debugd.c execute(): the camera daemon's exec limit.

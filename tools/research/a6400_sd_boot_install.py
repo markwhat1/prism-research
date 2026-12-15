@@ -248,6 +248,8 @@ def stage_paths(nonce: str) -> dict[str, str]:
         "hook": f"{stage}/sdboot_{nonce}_hook",
         "sh": f"{stage}/sdboot_{nonce}_sh",
         "read": f"{stage}/sdboot_{nonce}_read",
+        "preload_original": f"{stage}/sdboot_{nonce}_preload_original",
+        "preload_expected": f"{stage}/sdboot_{nonce}_preload_expected",
         "worker": f"{stage}/sdboot_{nonce}_worker.sh",
         "done": f"/tmp/jiritsu/sdboot_{nonce}.done",
     }
@@ -266,8 +268,12 @@ def build_worker_script(
     publishes the preload entry. ``inert`` keeps the marker to the end and checks it again before
     the success receipt; a plain install removes it only after the preload is synced. Uninstall
     creates the marker, then removes only this installer's preload line, then the companions and
-    the marker. Both keep every other ``ld.so.preload`` byte, never delete
-    ``ld.so.preload.stock_bak``, and fail (no success receipt) on any failed write, rename or sync.
+    the marker. Both never delete ``ld.so.preload.stock_bak``, and fail (no success receipt) on any
+    failed write, rename or sync.
+
+    The worker never works out preload bytes. The PC stages the original it read and the exact bytes
+    to publish; the worker compares whole files with ``cmp``, where a failed read counts as a
+    difference, and stops before the rename on any of them with the live file untouched.
     """
     if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("Worker nonce must be 32 lowercase hex characters")
@@ -319,34 +325,29 @@ publish_marker() {{
     run_bb sync || fail "marker_sync_failed"
 }}
 
-# Copy the preload to $preload.new without {PRELOAD_ENTRY}, keeping every other byte
-# (blank lines included). $1=1 ends an unterminated last line with a newline, for an append.
-copy_preload_without_entry() {{
-    : > "$preload.new" || fail "create_preload_new_failed"
-    [ -f "$preload" ] || return 0
-    line=""
-    while IFS= read -r line; do
-        [ "$line" = "{PRELOAD_ENTRY}" ] && continue
-        echo "$line" >> "$preload.new" || fail "copy_preload_line_failed"
-    done < "$preload"
-    if [ -n "$line" ] && [ "$line" != "{PRELOAD_ENTRY}" ]; then
-        if [ "$1" = 1 ]; then
-            echo "$line" >> "$preload.new" || fail "copy_preload_tail_failed"
-        else
-            echo -n "$line" >> "$preload.new" || fail "copy_preload_tail_failed"
-        fi
-    fi
-    return 0
+# The original the PC read and the exact bytes to publish, both staged by the PC.
+preload_original="$STAGE_DIR/sdboot_{nonce}_preload_original"
+preload_expected="$STAGE_DIR/sdboot_{nonce}_preload_expected"
+preload_new="$preload.new"
+same_bytes() {{ run_bb cmp -s "$1" "$2"; }}
+
+# Before any change: the new bytes keep the debugger's line and the live file is the one the PC read.
+check_preload_inputs() {{
+    run_bb grep -qxF '{DEBUGGER_PRELOAD_ENTRY}' "$preload_expected" || fail "expected_preload_lacks_debugger"
+    same_bytes "$preload_original" "$preload" || fail "preload_is_not_the_original"
 }}
 
-count_preload_entry() {{
-    entries=0
-    [ -f "$preload" ] || return 0
-    line=""
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [ "$line" = "{PRELOAD_ENTRY}" ]; then entries=$((entries + 1)); fi
-    done < "$preload"
-    return 0
+# The live file is replaced only by a rename of a candidate that was compared and synced.
+publish_preload() {{
+    if ! same_bytes "$preload_original" "$preload_expected"; then
+        run_bb cp -f "$preload_expected" "$preload_new" || fail "preload_candidate_write_failed"
+        same_bytes "$preload_expected" "$preload_new" || fail "preload_candidate_mismatch"
+        run_bb sync || fail "preload_candidate_sync_failed"
+        same_bytes "$preload_original" "$preload" || fail "preload_changed_before_rename"
+        run_bb mv -f "$preload_new" "$preload" || fail "mv_preload_failed"
+    fi
+    same_bytes "$preload_expected" "$preload" || fail "verify_preload_failed"
+    run_bb sync || fail "preload_sync_failed"
 }}
 """
     if mode == "install":
@@ -392,37 +393,29 @@ install_one() {{
     verify_digest "$expected" "$dst" || fail "verify_final_$dst"
 }}
 
+check_preload_inputs
 publish_marker
 install_one "$stage_hook" "$SETTING_ROOT/{HOOK_NAME}" '{h_sha}'
 install_one "$stage_sh" "$SETTING_ROOT/{SCRIPT_NAME}" '{s_sha}'
 install_one "$stage_read" "$SETTING_ROOT/{READER_NAME}" '{r_sha}'
 run_bb sync || fail "companions_sync_failed"
 
-if [ -f "$preload" ] && [ ! -e "$ETC_ROOT/ld.so.preload.stock_bak" ]; then
-    run_bb cp -f "$preload" "$ETC_ROOT/ld.so.preload.stock_bak.tmp" || fail "backup_preload_failed"
-    run_bb mv -f "$ETC_ROOT/ld.so.preload.stock_bak.tmp" "$ETC_ROOT/ld.so.preload.stock_bak" \\
-        || fail "backup_preload_mv_failed"
+stock_bak="$ETC_ROOT/ld.so.preload.stock_bak"
+if [ ! -e "$stock_bak" ]; then
+    run_bb cp -f "$preload_original" "$stock_bak.tmp" || fail "backup_preload_failed"
+    same_bytes "$preload_original" "$stock_bak.tmp" || fail "backup_preload_mismatch"
+    run_bb mv -f "$stock_bak.tmp" "$stock_bak" || fail "backup_preload_mv_failed"
 fi
-copy_preload_without_entry 1
-echo "{PRELOAD_ENTRY}" >> "$preload.new" || fail "write_preload_entry_failed"
-run_bb mv -f "$preload.new" "$preload" || fail "mv_preload_failed"
-count_preload_entry
-[ "$entries" -eq 1 ] || fail "verify_preload_failed"
-run_bb sync || fail "preload_sync_failed"
+publish_preload
 {marker_tail}
 echo "{DONE_TAG}:{nonce}:{done_word}" > "$DONE_FILE.tmp"
 run_bb mv -f "$DONE_FILE.tmp" "$DONE_FILE"
 """
     else:
         body = f"""
+check_preload_inputs
 publish_marker
-if [ -f "$preload" ]; then
-    copy_preload_without_entry 0
-    run_bb mv -f "$preload.new" "$preload" || fail "mv_preload_failed"
-    count_preload_entry
-    [ "$entries" -eq 0 ] || fail "preload_entry_still_present"
-    run_bb sync || fail "preload_sync_failed"
-fi
+publish_preload
 for f in "$SETTING_ROOT/{HOOK_NAME}" "$SETTING_ROOT/{SCRIPT_NAME}" "$SETTING_ROOT/{READER_NAME}" \\
     "$SETTING_ROOT/{HOOK_NAME}.new" "$SETTING_ROOT/{SCRIPT_NAME}.new" "$SETTING_ROOT/{READER_NAME}.new" \\
     "$MARKER.tmp"; do
@@ -466,7 +459,7 @@ def done_receipt(nonce: str, word: str) -> bytes:
 
 
 def preload_without_entry(data: bytes) -> bytes:
-    """``data`` without this installer's preload line, every other byte kept (the uninstall worker)."""
+    """``data`` without this installer's preload line, every other byte kept: what an uninstall publishes."""
     entry = PRELOAD_ENTRY.encode("ascii")
     parts = data.split(b"\n")
     kept = bytearray()
@@ -480,26 +473,37 @@ def preload_without_entry(data: bytes) -> bytes:
 
 
 def preload_with_entry(data: bytes) -> bytes:
-    """What the install worker leaves: every other byte kept, then this installer's line."""
+    """What an install publishes: every other byte kept, then this installer's line."""
     kept = preload_without_entry(data)
     if kept and not kept.endswith(b"\n"):
         kept += b"\n"
     return kept + PRELOAD_ENTRY.encode("ascii") + b"\n"
 
 
-def preload_install_problems(data: bytes | None) -> list[str]:
-    """Why an install must not touch this ``ld.so.preload``: it must hold the USB debugger's entry
-    and nothing else but, on a reinstall, this installer's own (blank lines are allowed)."""
+def preload_debugger_problems(data: bytes | None) -> list[str]:
+    """Why these are not whole ``ld.so.preload`` bytes that start the USB debugger; empty if they are."""
     if data is None:
         return [
             f"{PRELOAD_PATH} is missing, so the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY} is not there"
         ]
-    entries = [line for line in data.split(b"\n") if line]
-    problems = []
-    if DEBUGGER_PRELOAD_ENTRY.encode("ascii") not in entries:
-        problems.append(
+    if len(data) >= SMALL_READ_LIMIT:
+        return [
+            f"{PRELOAD_PATH} reached the {SMALL_READ_LIMIT}-byte read limit, so it was not read whole"
+        ]
+    if DEBUGGER_PRELOAD_ENTRY.encode("ascii") not in data.split(b"\n"):
+        return [
             f"{PRELOAD_PATH} does not hold the USB debugger's entry {DEBUGGER_PRELOAD_ENTRY}"
-        )
+        ]
+    return []
+
+
+def preload_install_problems(data: bytes | None) -> list[str]:
+    """Why an install must not touch this ``ld.so.preload``: it must hold the USB debugger's entry
+    and nothing else but, on a reinstall, this installer's own (blank lines are allowed)."""
+    problems = preload_debugger_problems(data)
+    if data is None:
+        return problems
+    entries = [line for line in data.split(b"\n") if line]
     allowed = (DEBUGGER_PRELOAD_ENTRY.encode("ascii"), PRELOAD_ENTRY.encode("ascii"))
     unexpected = [line for line in entries if line not in allowed]
     if unexpected:
@@ -839,6 +843,24 @@ def load_backup_receipt(path: Path | None) -> dict[str, object]:
     return receipt
 
 
+def stage_preload(
+    session: CameraSession, nonce: str, original: bytes, expected: bytes
+) -> list[tuple[Path, str]]:
+    """Save the preload this run read and the exact bytes it publishes; returns their uploads."""
+    problems = preload_debugger_problems(expected)
+    if problems:
+        raise Refused("the new preload bytes are not usable: " + "; ".join(problems))
+    uploads = []
+    for key, data in (("preload_original", original), ("preload_expected", expected)):
+        local = session.workdir / f"sdboot_{nonce}_{key}"
+        local.write_bytes(data)
+        uploads.append((local, stage_paths(nonce)[key]))
+    print(
+        f"original {PRELOAD_PATH} saved as {uploads[0][0]} ({len(original)} bytes, sha256 {sha256_bytes(original)})"
+    )
+    return uploads
+
+
 def _stage_and_launch(
     session: CameraSession, nonce: str, uploads: list[tuple[Path, str]]
 ) -> None:
@@ -978,10 +1000,15 @@ def run_install(
     except TransportError as exc:
         raise Refused(f"could not read {PRELOAD_PATH}: {exc}") from exc
     problems = preload_install_problems(before)
-    if problems:
+    if before is None or problems:
         raise Refused("; ".join(problems))
+    expected_preload = preload_with_entry(before)
 
-    _stage_and_launch(session, nonce, uploads)
+    _stage_and_launch(
+        session,
+        nonce,
+        stage_preload(session, nonce, before, expected_preload) + uploads,
+    )
     word = "INSTALLED_INERT" if inert else "INSTALLED"
     wait_for_done(session, nonce, word)
 
@@ -1003,7 +1030,6 @@ def run_install(
         raise StateUnknown(
             f"read-back failed after the worker's receipt: {exc}"
         ) from exc
-    expected_preload = preload_with_entry(before or b"")
     if preload != expected_preload:
         mismatches.append(
             f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}"
@@ -1021,7 +1047,8 @@ def run_install(
         "files": {
             remote: companions[key]["sha256"] for key, remote in COMPANION_DESTS.items()
         },
-        "preload_before": (before or b"").decode("utf-8", "replace"),
+        "preload_before": before.decode("utf-8", "replace"),
+        "preload_before_sha256": sha256_bytes(before),
         "preload_after": expected_preload.decode("utf-8", "replace"),
         "disable_marker": "present" if inert else "absent",
         "readback_verified": True,
@@ -1031,7 +1058,10 @@ def run_install(
 def run_uninstall(
     session: CameraSession, *, nonce: str, uploads: list[tuple[Path, str]]
 ) -> dict[str, object]:
-    """Uninstall over the debugger: marker first, own preload line only, then companions and marker."""
+    """Uninstall over the debugger: marker first, own preload line only, then companions and marker.
+
+    Refused unless the live preload starts the debugger: a damaged one is not this mode's to publish.
+    """
     try:
         camera = camera_identity(session)
     except (TransportError, RemoteFileMissing) as exc:
@@ -1044,8 +1074,16 @@ def run_uninstall(
         before = session.read_or_none(PRELOAD_PATH, "preload-before")
     except TransportError as exc:
         raise Refused(f"could not read {PRELOAD_PATH}: {exc}") from exc
+    problems = preload_debugger_problems(before)
+    if before is None or problems:
+        raise Refused("; ".join(problems))
+    expected_preload = preload_without_entry(before)
 
-    _stage_and_launch(session, nonce, uploads)
+    _stage_and_launch(
+        session,
+        nonce,
+        stage_preload(session, nonce, before, expected_preload) + uploads,
+    )
     wait_for_done(session, nonce, "UNINSTALLED")
 
     mismatches = []
@@ -1058,7 +1096,6 @@ def run_uninstall(
         raise StateUnknown(
             f"read-back failed after the worker's receipt: {exc}"
         ) from exc
-    expected_preload = None if before is None else preload_without_entry(before)
     if preload != expected_preload:
         mismatches.append(
             f"{PRELOAD_PATH} reads {preload!r}, expected {expected_preload!r}"
@@ -1069,10 +1106,9 @@ def run_uninstall(
         "status": "uninstalled",
         "nonce": nonce,
         "camera": camera,
-        "preload_before": None if before is None else before.decode("utf-8", "replace"),
-        "preload_after": None
-        if expected_preload is None
-        else expected_preload.decode("utf-8", "replace"),
+        "preload_before": before.decode("utf-8", "replace"),
+        "preload_before_sha256": sha256_bytes(before),
+        "preload_after": expected_preload.decode("utf-8", "replace"),
         "readback_verified": True,
     }
 
@@ -1233,7 +1269,10 @@ def run_debugger_mode(
                 )
                 plan = [
                     f"PLAN uninstall over the USB debugger, nonce {nonce}",
-                    f"  read first: debugger info and /version.txt (must be FW 2.00 {FW200_SYSTEM_VERSION})",
+                    (
+                        f"  read first: debugger info and /version.txt (must be FW 2.00 {FW200_SYSTEM_VERSION}); "
+                        f"{PRELOAD_PATH} must hold {DEBUGGER_PRELOAD_ENTRY}"
+                    ),
                     f"  exec (stage): {stage_command(nonce)}",
                 ]
                 for remote in COMPANION_DESTS.values():
@@ -1243,6 +1282,10 @@ def run_debugger_mode(
             )
             plan += [
                 _file_line("worker", *staged[-1]),
+                (
+                    f"  push preload: the original {PRELOAD_PATH} just read and the exact new bytes -> "
+                    f"{paths['preload_original']} and {paths['preload_expected']}"
+                ),
                 f"  marker: {DISABLE_MARKER} is {state}",
                 (
                     f"  preload: {PRELOAD_PATH} {'gains' if mode == 'install' else 'loses'} the line {PRELOAD_ENTRY}; "

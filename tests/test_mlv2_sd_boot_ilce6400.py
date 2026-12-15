@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import io
 import json
@@ -511,9 +512,8 @@ class Ilce6400InstallerTests(unittest.TestCase):
             (setting / "Backup.bin").write_bytes(b"BACKUP")
             (setting / "disable_sd_boot").write_bytes(b"1")
             (etc / "toprc").write_bytes(b"TOPRC")
-            (etc / "ld.so.preload").write_text(
-                "/setting/other_lib.so\n", encoding="ascii"
-            )
+            other = f"{inst6400.DEBUGGER_PRELOAD_ENTRY}\n/setting/other_lib.so\n"
+            (etc / "ld.so.preload").write_text(other, encoding="ascii")
 
             nonce = "a" * 32
             companions = info["companions"]
@@ -531,6 +531,13 @@ class Ilce6400InstallerTests(unittest.TestCase):
             )
             uninst_sh = inst6400.build_worker_script(mode="uninstall", nonce=nonce)
 
+            def stage_preload(change: Callable[[bytes], bytes]) -> None:
+                original = (etc / "ld.so.preload").read_bytes()
+                (stage / f"sdboot_{nonce}_preload_original").write_bytes(original)
+                (stage / f"sdboot_{nonce}_preload_expected").write_bytes(
+                    change(original)
+                )
+
             done_file = stage / f"sdboot_{nonce}.done"
             out_log = stage / "out.txt"
             env = dict(
@@ -542,6 +549,7 @@ class Ilce6400InstallerTests(unittest.TestCase):
                 MLV2_TEST_OUT_LOG=str(out_log),
                 MLV2_TEST_SKIP_MOUNT_CHECK="1",
             )
+            stage_preload(inst6400.preload_with_entry)
             subprocess.run(["sh", "-c", inst_sh.decode("ascii")], env=env, check=True)
             self.assertEqual(
                 done_file.read_text(encoding="ascii").strip(),
@@ -550,18 +558,16 @@ class Ilce6400InstallerTests(unittest.TestCase):
             self.assertFalse((setting / "disable_sd_boot").exists())
             self.assertEqual(
                 (etc / "ld.so.preload").read_text(encoding="ascii"),
-                f"/setting/other_lib.so\n{inst6400.PRELOAD_ENTRY}\n",
+                f"{other}{inst6400.PRELOAD_ENTRY}\n",
             )
 
+            stage_preload(inst6400.preload_without_entry)
             subprocess.run(["sh", "-c", uninst_sh.decode("ascii")], env=env, check=True)
             self.assertEqual(
                 done_file.read_text(encoding="ascii").strip(),
                 f"__A6400_SDBOOT_DONE__:{nonce}:UNINSTALLED",
             )
-            self.assertEqual(
-                (etc / "ld.so.preload").read_text(encoding="ascii"),
-                "/setting/other_lib.so\n",
-            )
+            self.assertEqual((etc / "ld.so.preload").read_text(encoding="ascii"), other)
             self.assertFalse((setting / inst6400.HOOK_NAME).exists())
             self.assertFalse((setting / inst6400.SCRIPT_NAME).exists())
             self.assertFalse((setting / inst6400.READER_NAME).exists())
