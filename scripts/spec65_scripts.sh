@@ -13,7 +13,8 @@
 # Each run writes under a new artifacts/spec65-check/<time>-<suite>-XXXXXX/
 # (git-ignored), with TMPDIR inside it, and removes nothing there.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
+cd "$REPO_ROOT"
 # shellcheck source=scripts/spec65_pytest.sh
 . scripts/spec65_pytest.sh
 spec65_toolchain

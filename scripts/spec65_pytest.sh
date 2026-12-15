@@ -18,8 +18,9 @@
 #   exists, or any other deselection, fails the step.
 # - Puts the ARM cross toolchain on PATH first: without it the ARM-built tests
 #   skip, and the baseline in check.toml was measured with it.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
 
-SPEC65_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SPEC65_ROOT=$REPO_ROOT
 
 # Both fail on Unicorn `Unhandled syscall 19` at 475d1fb33, outside spec #65.
 SPEC65_BASELINE_DESELECT=(

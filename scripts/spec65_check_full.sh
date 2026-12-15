@@ -9,7 +9,8 @@
 # from pytest's summary line. The [run] suites are not called here:
 # `check.py full` runs each [run] command once after this script.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
+cd "$REPO_ROOT"
 # shellcheck source=scripts/spec65_pytest.sh
 . scripts/spec65_pytest.sh
 
