@@ -62,7 +62,7 @@ def _run_build(out: Path, *args: str, env: dict[str, str]) -> subprocess.Complet
     full = {k: v for k, v in os.environ.items() if k not in ("MLV2_ILCE6400_FORM", "CI_SKIP_SYSROOT")}
     full.update(env)
     return subprocess.run(
-        ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args], env=full, capture_output=True, text=True
+        ["bash", str(MLV2 / "build_wsl.sh"), str(out), *args], env=full, capture_output=True, text=True, check=False
     )
 
 
@@ -272,7 +272,7 @@ class Ilce6400JointBuildTests(unittest.TestCase):
         self.assertEqual(sd_mod[:8] + sd_mod[12:], mm_mod[:8] + mm_mod[12:], "only the flags word differs")
         info = inst6400.validate_sd_build(joint)
         self.assertEqual(info["tar_members"], JOINT_MEMBERS)
-        self.assertLessEqual(info["tar_bytes"], inst6400.MAX_CARD_ARCHIVE)
+        self.assertLessEqual((joint / "card/MLV2.TAR").stat().st_size, inst6400.MAX_CARD_ARCHIVE)
 
 
 class Ilce6400InstallerTests(unittest.TestCase):
