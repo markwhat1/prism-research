@@ -7,18 +7,24 @@
 # picks the profile at ON from the body (/version.txt) and the running libraries.
 # At ON it also finds its addresses itself in the running camera (wifisync.cfg
 # resolver=shadow or decide, mods/wifisync/README.md).
-# Usage: build_wsl.sh OUTPUT_DIR [--target multi]
+# Usage: build_wsl.sh OUTPUT_DIR [--target multi] [--auto-on-out FILE]
 # The former per-body targets (ilce_6400, ilce_6400_8257) and ilce_6400a are
 # accepted as names of the same package, so older commands keep working.
+# --auto-on-out FILE also packs the same objects with the auto-on flag to FILE,
+# for the joint ILCE-6400 SD boot package (MLV2_ILCE6400_FORM=joint in
+# tools/native_camera/mlv2/build_wsl.sh). WiFiSync.mod is unchanged by it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-OUT=${1:?usage: build_wsl.sh OUTPUT_DIR [--target multi]}
+OUT=${1:?usage: build_wsl.sh OUTPUT_DIR [--target multi] [--auto-on-out FILE]}
 shift
 TARGET="${MOD_TARGET:-multi}"
+AUTO_ON_OUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
     --target=*) TARGET="${1#*=}"; shift ;;
+    --auto-on-out) AUTO_ON_OUT="${2:?--auto-on-out needs a FILE}"; shift 2 ;;
+    --auto-on-out=*) AUTO_ON_OUT="${1#*=}"; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -104,18 +110,20 @@ fi
 BSS_ALIGNED=$(( (BSS + 4095) / 4096 * 4096 ))
 echo "bss=$BSS aligned=$BSS_ALIGNED"
 
-python3 -m tools.research.pack_mod_v2 \
-  --elf "$OUT/wifisync.elf" \
-  --name "WiFiSync" \
-  --on ws_on --off ws_on \
-  --bss "$BSS_ALIGNED" \
-  --submenu-bss-off 4 \
-  --submenu-cfg ws_cfg \
-  --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt \
-  --data-symbol ws_ap_script \
-  --submenu-item "Standby Mode:0:Low-Power Wi-Fi|Deep Sleep (BLE)" \
-  --submenu-item "AP Width:0:80 MHz|40 MHz|20 MHz" \
-  --submenu-item "AP Channel:0:Ch 36|Ch 40|Ch 44|Ch 48" \
+pack_args=(
+  --elf "$OUT/wifisync.elf"
+  --name "WiFiSync"
+  --on ws_on --off ws_on
+  --bss "$BSS_ALIGNED"
+  --submenu-bss-off 4
+  --submenu-cfg ws_cfg
+  --reloc-layout tools/native_camera/mlv2/reference_layout_ilce6400.txt
+  --data-symbol ws_ap_script
+  --submenu-item "Standby Mode:0:Low-Power Wi-Fi|Deep Sleep (BLE)"
+  --submenu-item "AP Width:0:80 MHz|40 MHz|20 MHz"
+  --submenu-item "AP Channel:0:Ch 36|Ch 40|Ch 44|Ch 48"
+)
+python3 -m tools.research.pack_mod_v2 "${pack_args[@]}" \
   --out "$OUT/WiFiSync.mod" | tee "$OUT/pack.json"
 
 # Mod Loader v2 refuses a module whose code + bss exceed 1 MiB
@@ -148,3 +156,10 @@ print(f"profiles={len(profiles)} reloc_words={len(got)} (libmpr.so: a literal ad
 PY
 
 sha256sum "$OUT/WiFiSync.mod" > "$OUT/WiFiSync.mod.sha256"
+
+# The joint SD package's copy: the same pack plus the auto-on flag, after the
+# checks above passed on WiFiSync.mod.
+if [ -n "$AUTO_ON_OUT" ]; then
+  python3 -m tools.research.pack_mod_v2 "${pack_args[@]}" --auto-on \
+    --out "$AUTO_ON_OUT" > "$OUT/pack-auto-on.json"
+fi

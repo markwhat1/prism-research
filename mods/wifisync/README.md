@@ -81,6 +81,8 @@ The build rejects absolute/GOT
 relocations, runtime helper imports and TBB/TBH jump tables. The Unicorn packaging test requires a file under 256 KiB and file plus BSS at most 1 MiB.
 The loader checks code plus BSS against 1 MiB.
 
+`--auto-on-out FILE` also packs the same objects with the auto-on flag (`SMOD_V2_FLAG_AUTO_ON`, flags `0x2C`) to FILE, after those checks pass. Only the ILCE-6400 joint SD boot package uses that copy (`MLV2_ILCE6400_FORM=joint` in `tools/native_camera/mlv2/build_wsl.sh`, spec #65 in markwhat1/a6400-wifi), where Mod Loader v2 switches WiFiSync ON the first time it lists the file. `WiFiSync.mod` itself is the same with or without the option (flags `0x24`), so Mod Manager installs are unchanged.
+
 The [tracked package](#install-ram-only) has 199,536 bytes of code and 589,824 bytes of BSS.
 The earlier Docker builds reproduced the 122,448-byte `7802fe52` package.
 [The Android fetcher](../../apps/android/bionz_look_lab/tool/fetch_mods.py) still pins
