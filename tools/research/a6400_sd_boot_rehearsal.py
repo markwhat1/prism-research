@@ -62,17 +62,8 @@ DEFAULT_IMAGES = Path("/mnt/c/a6400/flash-image/in")
 DEFAULT_OUT = Path.home() / "Claude-Code/_scratch/a6400-office/spec31/rehearsal"
 SETTING_IMAGE = "nflasha2.img"
 ETC_IMAGE = "nflasha10.img"
-JOINT_MEMBERS = [
-    "guard",
-    "mlv2.req",
-    "core.bin",
-    "MenuTouchFull.mod",
-    "ModsTabIcon.rle",
-    "WiFiSync.mod",
-]
-# SMOD v2 header flags RELOC | AUTO_ON | SUBMENU (mlv2.h).
 WIFISYNC_AUTO_ON_FLAGS = 0x2C
-DEBUGGER_EXE = "/setting/a6400_usb_debugd.elf"
+DEBUGGER_EXE = installer.DEBUGGER_EXE
 DEBUGGER_LINE = installer.DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"
 CLEAR_SECS = 60
 LOG_LIMIT = 8192
@@ -607,21 +598,7 @@ class Rehearsal:
     def build(self) -> list[str]:
         self.parts.build(self.build_dir)
         info = installer.validate_sd_build(self.build_dir)
-        expect(
-            info["tar_members"] == JOINT_MEMBERS,
-            f"MLV2.TAR holds {info['tar_members']}",
-        )
-        hook = (self.build_dir / "companion" / installer.HOOK_NAME).read_bytes()
-        expect(
-            b"/usr/bin/im.elf" not in hook,
-            "the hook names /usr/bin/im.elf: this is the standalone form, not the joint form",
-        )
-        for needed in (
-            DEBUGGER_EXE,
-            installer.DISABLE_MARKER,
-            "/setting/mlv2_sd_boot.sh",
-        ):
-            expect(needed.encode("ascii") in hook, f"the hook does not name {needed}")
+        installer.check_joint_form(self.build_dir)
         mod = self.tar_members()["WiFiSync.mod"]
         flags = struct.unpack_from("<I", mod, 8)[0]
         expect(
@@ -633,22 +610,18 @@ class Rehearsal:
         )
         self.artifacts = self.artifact_hashes()
         return [
-            f"MLV2.TAR {info['tar_bytes']} bytes, members {', '.join(JOINT_MEMBERS)}",
+            f"MLV2.TAR {info['tar_bytes']} bytes, members {', '.join(installer.JOINT_MEMBERS)}",
             f"hook starts only inside {DEBUGGER_EXE}; WiFiSync flags {flags:#x}",
         ]
 
     def tmp_bt_fit(self) -> list[str]:
         archive = (self.build_dir / "card/MLV2.TAR").read_bytes()
         members = self.tar_members()
-        peak = packager.tmp_bt_peak(archive)
+        peak = installer.check_tmp_bt_fit(self.build_dir)
         unpacked = sum(map(len, members.values()))
         numbers = (
             f"peak {peak} of {packager.TMP_BT_BYTES} bytes: MLV2.TAR {len(archive)}, "
             f"members {unpacked}, the rest page rounding and the worker's own files"
-        )
-        expect(
-            peak <= packager.TMP_BT_BYTES,
-            f"the package does not fit /tmp_bt: {numbers}",
         )
         guard = members["guard"]
         return [
@@ -693,7 +666,7 @@ class Rehearsal:
         (self.camera / "version.txt").write_text(
             installer.FW200_SYSTEM_VERSION + "\n", encoding="ascii"
         )
-        (self.camera / installer_device()).write_bytes(
+        (self.camera / installer.ETC_PARTITION_DEVICE.lstrip("/")).write_bytes(
             hashlib.shake_256(b"a6400 rehearsal /etc partition").digest(
                 installer.ETC_PARTITION_BYTES
             )
@@ -715,7 +688,7 @@ class Rehearsal:
             f"backup-etc used {sorted(used)}, not only info and read",
         )
         receipt = json.loads(self.receipt.read_text(encoding="utf-8"))
-        want = sha256_file(self.camera / installer_device())
+        want = sha256_file(self.camera / installer.ETC_PARTITION_DEVICE.lstrip("/"))
         expect(
             receipt["sha256"] == want,
             f"receipt sha256 {receipt['sha256']} is not {want}",
@@ -974,11 +947,6 @@ class Rehearsal:
             "a build artifact changed during the run",
         )
         return ["same commit, no uncommitted changes, same artifact hashes"]
-
-
-def installer_device() -> str:
-    """The fake camera's path of the /etc partition (``/dev/nflasha10``)."""
-    return "dev/nflasha10"
 
 
 def cell(text: str) -> str:

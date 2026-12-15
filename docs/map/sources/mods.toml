@@ -83,6 +83,7 @@ records = [
   "E0903:ilce-7rm4a",
   "E0904:ilce-7rm4a",
   "0904-filmsim-hardware/*",
+  "E2600001",
 ]
 
 [[entity]]
@@ -367,6 +368,13 @@ entities = ["mod.wifisync"]
 status = "verified-offline"
 text = "In QEMU sony-a6400 running the ILCE-6400 2.00 build (8.2.6.0) from the owner's flash copy, Sony's Fsys drive table g_fsys (libInfraFsys.so .dynsym object at 0xA9998, 32,424 bytes) had A: = /dev/nflasha23 and B: = /dev/mmca in every complete read-only sample of two boots, the reverse of the physical ILCE-6400 in E0222. Each record holds its letter at +0x0B, the Fsys_Mount device name at +0x954 and that name's length at +0x973; the WiFiSync drive lookup reads those bytes, logged sd_drive 66 (B:) and synced six JPEGs from the card with matching SHA-256. Table read in the emulator only; whether the order is the emulator's or 8.2.6.0's is not known (E0222's camera is inferred to have run 8.2.6.0, from its captured libmpr.so in E0757). On 2026-12-10 main's fixed-A: WiFiSync found the card on A: on the owner's physical 8.2.6.0 body (config_sd 303, dcim_find_rc 0; g_fsys not read there), so the B: order is seen only in QEMU so far."
 evidence = ["E0896:fsys-drive", "E0222", "E0757:opengate"]
+
+[[claim]]
+id = "C2600001"
+entities = ["mod.loader-v2"]
+status = "verified-offline"
+text = "In QEMU sony-a6400 running the ILCE-6400 2.00 build (8.2.6.0) from one owner's flash copy, the firmware mounts /tmp_bt at 1 MiB. The SD boot package with the 620,732-byte static guard needs about 1.43 MB there and a traced worker stopped at 'No space left on device'; the package with the 13,408-byte small guard unpacked and installed Mod Loader v2 in one boot. The mount size was not read on a physical camera."
+evidence = ["E2600001"]
 
 [[claim]]
 id = "C15"

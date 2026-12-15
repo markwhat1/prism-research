@@ -36,11 +36,13 @@ import json
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
 import time
-from typing import Protocol, cast
+from types import FrameType
+from typing import Protocol, Self, cast
 import uuid
 
 from project_paths import PROJECT_ROOT
@@ -56,6 +58,7 @@ from tools.research.a6400a_sd_boot_install import (
     prep_sd_card,
     sha256_bytes,
 )
+from tools.research.package_mlv2_sd import TMP_BT_BYTES, tmp_bt_peak
 
 DEFAULT_SD_BUILD = PROJECT_ROOT / "artifacts" / "tests" / "mlv2-fw200-build-1"
 SHIM_CAVE_START = 0x05662000
@@ -67,11 +70,16 @@ DEBUGGER_PRELOAD_ENTRY = "/setting/usb_debug_launcher.so"
 PRELOAD_PATH = "/etc/ld.so.preload"
 STOCK_BAK_PATH = "/etc/ld.so.preload.stock_bak"
 DISABLE_MARKER = "/setting/disable_sd_boot"
+# The joint form (spec #65): its hook acts only in the debugger, and its card package is exactly this.
+DEBUGGER_EXE = "/setting/a6400_usb_debugd.elf"
+IM_EXE = "/usr/bin/im.elf"
+JOINT_MEMBERS = ["guard", "mlv2.req", "core.bin", "MenuTouchFull.mod", "ModsTabIcon.rle", "WiFiSync.mod"]
 # /version.txt of the ILCE-6400 FW 2.00 (8.2.6.0) rootfs (docs/WIFISYNC_PORTING.md).
 FW200_SYSTEM_VERSION = "38111_06.2021081003"
 # The camera daemon's frame payload (a6400_usb_debugd.c DATA); an exec command must be shorter.
 EXEC_PAYLOAD_LIMIT = 4064
-# The vfat /etc partition's size; backup-etc reads one byte past it to catch extra data.
+# The vfat /etc partition and its size; backup-etc reads one byte past it to catch extra data.
+ETC_PARTITION_DEVICE = "/dev/nflasha10"
 ETC_PARTITION_BYTES = 12_582_912
 BACKUP_RECEIPT_KIND = "a6400_sd_boot_etc_backup"
 BACKUP_RECEIPT_NAME = "backup-receipt.json"
@@ -83,8 +91,8 @@ STAGE_TAG = "__A6400_SDBOOT_STAGE__"
 LAUNCH_TAG = "__A6400_SDBOOT_LAUNCHED__"
 DONE_TAG = "__A6400_SDBOOT_DONE__"
 FAIL_TAG = "__A6400_SDBOOT_FAIL__"
-# Exit codes of the debugger modes: refused before any camera change; stopped with a known state;
-# stopped with the camera state unknown.
+# Exit codes of the debugger modes: refused, or interrupted before the stage, so no camera change; stopped
+# with a known state; stopped with the camera state unknown, an interrupt once the stage began included.
 RC_REFUSED = 2
 RC_FAILED = 3
 RC_UNKNOWN = 4
@@ -164,6 +172,28 @@ def validate_sd_build(build_dir: Path, *, allow_arrivederci: bool = False) -> di
             "read": {"name": READER_NAME, "path": str(read_path), "bytes": len(read_bytes), "sha256": sha256_bytes(read_bytes), "sha1": sha1_bytes(read_bytes)},
         },
     }
+
+
+def check_joint_form(build_dir: Path) -> None:
+    """ValueError unless the build is the joint form: the hook's paths and the exact MLV2.TAR members."""
+    hook = (build_dir / "companion" / HOOK_NAME).read_bytes()
+    if IM_EXE.encode("ascii") in hook:
+        raise ValueError(f"the hook names {IM_EXE}: this is the standalone form, not the joint form")
+    for needed in (DEBUGGER_EXE, DISABLE_MARKER, f"/setting/{SCRIPT_NAME}"):
+        if needed.encode("ascii") not in hook:
+            raise ValueError(f"the hook does not name {needed}")
+    with tarfile.open(build_dir / "card" / "MLV2.TAR") as card:
+        names = card.getnames()
+    if names != JOINT_MEMBERS:
+        raise ValueError(f"MLV2.TAR holds {names}, not the joint package's {JOINT_MEMBERS}")
+
+
+def check_tmp_bt_fit(build_dir: Path) -> int:
+    """Peak bytes of /tmp_bt the worker needs to unpack MLV2.TAR; ValueError if the camera's is too small."""
+    peak = tmp_bt_peak((build_dir / "card" / "MLV2.TAR").read_bytes())
+    if peak > TMP_BT_BYTES:
+        raise ValueError(f"MLV2.TAR needs {peak} bytes of /tmp_bt to unpack; the camera's holds {TMP_BT_BYTES}")
+    return peak
 
 
 def stage_paths(nonce: str) -> dict[str, str]:
@@ -554,6 +584,8 @@ class CameraSession:
         self.workdir = workdir
         self.sleep = sleep
         self.clock = clock
+        # Set just before the first exec, which begins the stage: from there an interrupt leaves the state unknown.
+        self.stage_begun = False
         self._reads = 0
 
     def read(self, remote: str, label: str, limit: int = SMALL_READ_LIMIT) -> bytes:
@@ -590,7 +622,7 @@ def run_backup_etc(session: CameraSession, out_dir: Path) -> dict[str, object]:
     Read-only: debugger ``info`` and ``read`` calls, no ``push`` and no ``exec``. The one-byte-larger
     limit catches extra data, which camera_debugger's ``read`` reports only as a warning.
     """
-    device = "/dev/nflasha10"
+    device = ETC_PARTITION_DEVICE
     try:
         camera = camera_identity(session)
     except (TransportError, RemoteFileMissing) as exc:
@@ -690,6 +722,7 @@ def load_backup_receipt(path: Path | None) -> dict[str, object]:
 def _stage_and_launch(session: CameraSession, nonce: str, uploads: list[tuple[Path, str]]) -> None:
     """Make the stage dir with one exec, push ``uploads`` into it, launch the worker with one exec."""
     paths = stage_paths(nonce)
+    session.stage_begun = True
     try:
         staged = session.exec(stage_command(nonce))
     except TransportError as exc:
@@ -739,15 +772,24 @@ def wait_for_done(session: CameraSession, nonce: str, word: str, *, timeout: flo
         raise StateUnknown(f"{done} holds {text!r}, not this run's receipt {expected.decode('ascii').strip()!r}")
 
 
-def read_back_state(session: CameraSession) -> list[str]:
-    """Best-effort read-back of everything the worker touches, for a report after a failure."""
+def read_back_state(session: CameraSession, signals: InterruptSignals) -> list[str]:
+    """Best-effort read-back of everything the worker touches, for a report after a failure.
+
+    One more interrupt ends it early, so a camera that no longer answers cannot hold up the record.
+    """
     lines = []
     for remote in (*COMPANION_DESTS.values(), DISABLE_MARKER, PRELOAD_PATH, STOCK_BAK_PATH):
         try:
+            signals.held = False
             data = session.read_or_none(remote, "state")
+            signals.held = True
         except TransportError as exc:
+            signals.held = True
             lines.append(f"  {remote}: not readable ({exc})")
             continue
+        except KeyboardInterrupt:
+            lines.append(f"  read-back interrupted at {remote}; it and the files after it were not read")
+            break
         if data is None:
             lines.append(f"  {remote}: absent")
         elif remote in (PRELOAD_PATH, STOCK_BAK_PATH):
@@ -819,6 +861,12 @@ def run_install(session: CameraSession, *, nonce: str, build_info: dict[str, obj
 def run_uninstall(session: CameraSession, *, nonce: str, uploads: list[tuple[Path, str]]) -> dict[str, object]:
     """Uninstall over the debugger: marker first, own preload line only, then companions and marker."""
     try:
+        camera = camera_identity(session)
+    except (TransportError, RemoteFileMissing) as exc:
+        raise Refused(f"could not read the camera identity: {exc}") from exc
+    if camera["firmware"] != FW200_SYSTEM_VERSION:
+        raise Refused(f"/version.txt reads {camera['firmware']!r}, not FW 2.00 {FW200_SYSTEM_VERSION!r}")
+    try:
         before = session.read_or_none(PRELOAD_PATH, "preload-before")
     except TransportError as exc:
         raise Refused(f"could not read {PRELOAD_PATH}: {exc}") from exc
@@ -842,6 +890,7 @@ def run_uninstall(session: CameraSession, *, nonce: str, uploads: list[tuple[Pat
     return {
         "status": "uninstalled",
         "nonce": nonce,
+        "camera": camera,
         "preload_before": None if before is None else before.decode("utf-8", "replace"),
         "preload_after": None if expected_preload is None else expected_preload.decode("utf-8", "replace"),
         "readback_verified": True,
@@ -859,6 +908,35 @@ def _new_artifacts_dir(path: Path) -> Path:
 
 def _file_line(label: str, local: Path, remote: str, data: bytes) -> str:
     return f"  push {label}: {local} -> {remote} ({len(data)} bytes, sha256 {sha256_bytes(data)})"
+
+
+class InterruptSignals:
+    """While entered, SIGINT (Ctrl-C) and SIGTERM raise one KeyboardInterrupt that names the signal.
+
+    That first one sets ``held``, and further signals are dropped while it is set, so the report and the
+    record are finished. A signal the caller already ignores stays ignored; exit restores the handlers.
+    """
+
+    def __init__(self) -> None:
+        self.held = False
+        self._previous: list[tuple[signal.Signals, signal.Handlers | Callable[[int, FrameType | None], object] | int]] = []
+
+    def _handle(self, signum: int, _frame: FrameType | None) -> None:
+        if not self.held:
+            self.held = True
+            raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    def __enter__(self) -> Self:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            if previous is not None and previous != signal.SIG_IGN:
+                self._previous.append((sig, previous))
+                signal.signal(sig, self._handle)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for sig, previous in self._previous:
+            signal.signal(sig, previous)
 
 
 def run_debugger_mode(
@@ -911,6 +989,8 @@ def run_debugger_mode(
             if mode == "install":
                 try:
                     build_info = validate_sd_build(args.build, allow_arrivederci=args.allow_arrivederci)
+                    check_joint_form(args.build)
+                    check_tmp_bt_fit(args.build)
                 except (OSError, ValueError, KeyError) as exc:
                     raise Refused(f"build {args.build} is not usable: {exc}") from exc
                 receipt = load_backup_receipt(args.backup_receipt)
@@ -941,6 +1021,7 @@ def run_debugger_mode(
                          "marker; mlv2_sd_strikes and mlv2_sd_boot.log stay")
                 plan = [
                     f"PLAN uninstall over the USB debugger, nonce {nonce}",
+                    f"  read first: debugger info and /version.txt (must be FW 2.00 {FW200_SYSTEM_VERSION})",
                     f"  exec (stage): {stage_command(nonce)}",
                 ]
                 for remote in COMPANION_DESTS.values():
@@ -965,43 +1046,53 @@ def run_debugger_mode(
         print(f"{mode}: plan only; nothing was sent to the camera. Re-run with --yes to carry it out.", file=sys.stderr)
         return RC_REFUSED
 
-    out_dir.mkdir(parents=True, exist_ok=False)
-    for local, _, data in staged:
-        local.write_bytes(data)
     uploads = [(local, remote) for local, remote, _ in staged]
-    transport = transport_factory(prefix) if transport_factory is not None else CommandPrefixTransport(prefix)
-    session = CameraSession(transport, out_dir, sleep=sleep, clock=clock)
     record: dict[str, object] = {"mode": mode, "nonce": nonce, "inert": bool(args.inert)}
-    try:
-        if mode == "backup-etc":
-            result = run_backup_etc(session, out_dir)
-        elif mode == "install":
-            result = run_install(session, nonce=nonce, build_info=build_info, receipt=receipt, uploads=uploads,
-                                 inert=args.inert)
-        else:
-            result = run_uninstall(session, nonce=nonce, uploads=uploads)
-    except Refused as exc:
-        record.update(outcome="refused", error=str(exc))
+    out_dir.mkdir(parents=True, exist_ok=False)
+    with InterruptSignals() as signals:
+        session: CameraSession | None = None
+        try:
+            try:
+                for local, _, data in staged:
+                    local.write_bytes(data)
+                transport = transport_factory(prefix) if transport_factory is not None else CommandPrefixTransport(prefix)
+                session = CameraSession(transport, out_dir, sleep=sleep, clock=clock)
+                if mode == "backup-etc":
+                    result = run_backup_etc(session, out_dir)
+                elif mode == "install":
+                    result = run_install(session, nonce=nonce, build_info=build_info, receipt=receipt, uploads=uploads,
+                                         inert=args.inert)
+                else:
+                    result = run_uninstall(session, nonce=nonce, uploads=uploads)
+                signals.held = True
+            except KeyboardInterrupt as exc:
+                if session is None or not session.stage_begun:
+                    raise Refused(f"interrupted ({exc}) before the stage exec") from exc
+                raise StateUnknown(f"interrupted ({exc}) after the stage began; the worker may be running") from exc
+        except Refused as exc:
+            signals.held = True
+            record.update(outcome="refused", error=str(exc))
+            _write_record(out_dir, record)
+            return refuse(f"{exc}; nothing was changed on the camera")
+        except (RunFailed, StateUnknown) as exc:
+            signals.held = True
+            unknown = isinstance(exc, StateUnknown)
+            print(f"{mode}: {'STOPPED, STATE UNKNOWN' if unknown else 'FAILED'}: {exc}", file=sys.stderr)
+            if unknown:
+                print(f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
+                      "reboot, power-cycle or pull the battery while the state is unknown.", file=sys.stderr)
+            state_lines: list[str] = []
+            if mode != "backup-etc" and session is not None:
+                state_lines = read_back_state(session, signals)
+                print(f"{mode}: camera state read back now:", file=sys.stderr)
+                print("\n".join(state_lines), file=sys.stderr)
+            record.update(outcome="unknown" if unknown else "failed", error=str(exc), state=state_lines)
+            _write_record(out_dir, record)
+            return RC_UNKNOWN if unknown else RC_FAILED
+        record.update(outcome="ok", result=result)
         _write_record(out_dir, record)
-        return refuse(f"{exc}; nothing was changed on the camera")
-    except (RunFailed, StateUnknown) as exc:
-        unknown = isinstance(exc, StateUnknown)
-        print(f"{mode}: {'STOPPED, STATE UNKNOWN' if unknown else 'FAILED'}: {exc}", file=sys.stderr)
-        if unknown:
-            print(f"{mode}: the camera state is UNKNOWN. Read back the files below before any retry, and do not "
-                  "reboot, power-cycle or pull the battery while the state is unknown.", file=sys.stderr)
-        state_lines: list[str] = []
-        if mode != "backup-etc":
-            state_lines = read_back_state(session)
-            print(f"{mode}: camera state read back now:", file=sys.stderr)
-            print("\n".join(state_lines), file=sys.stderr)
-        record.update(outcome="unknown" if unknown else "failed", error=str(exc), state=state_lines)
-        _write_record(out_dir, record)
-        return RC_UNKNOWN if unknown else RC_FAILED
-    record.update(outcome="ok", result=result)
-    _write_record(out_dir, record)
-    print(json.dumps(result, indent=2))
-    return 0
+        print(json.dumps(result, indent=2))
+        return 0
 
 
 def _write_record(out_dir: Path, record: dict[str, object]) -> None:
@@ -1035,7 +1126,8 @@ def main(
     parser.add_argument(
         "--allow-arrivederci",
         action="store_true",
-        help="Allow MLV2.TAR builds that explicitly opted in to bundling Arrivederci.mod.",
+        help="Allow MLV2.TAR builds that explicitly opted in to bundling Arrivederci.mod. "
+        "A --transport debugger install still refuses them: it takes only the joint package.",
     )
     parser.add_argument(
         "--transport",

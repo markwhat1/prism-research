@@ -5726,6 +5726,7 @@
         "C08",
         "C09",
         "C10",
+        "C2600001",
         "C17",
         "C19",
         "C20",
@@ -36890,6 +36891,15 @@
         "kind": "claim",
         "id": "C2600",
         "file": "2600-avcam-eight-knot-photometric-exposure-correction.md",
+        "status": "verified-offline"
+      }
+    ],
+    "E2600001": [
+      {
+        "area": "mods",
+        "kind": "claim",
+        "id": "C2600001",
+        "file": "2600001-ilce-6400-8260-tmp-bt-is-1-mib-in-qemu.md",
         "status": "verified-offline"
       }
     ],
@@ -68615,6 +68625,9 @@
     "2600-avcam-eight-knot-photometric-exposure-correction.md": [
       "imaging-pipeline",
       "qemu-a6400"
+    ],
+    "2600001-ilce-6400-8260-tmp-bt-is-1-mib-in-qemu.md": [
+      "mods"
     ],
     "2601-avcam-photometric-correction-selection-and-publication.md": [
       "imaging-pipeline",

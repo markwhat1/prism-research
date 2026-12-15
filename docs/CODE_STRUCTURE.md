@@ -429,7 +429,8 @@ any `/dev/mem` access).
 | `tools/mod_manager_gui.py` | Desktop GUI entry point (logic in `src/a6400/mod_manager/`). |
 | `tools/camera_debugger.py`, `camera_link.py`, `camera_shell.py`, `usb_*.py` | Camera connection, native USB/TCP debugger (`info`, `ps`, `read`, `exec`, `mem`, `push`, `dmesg`, `dump-ring`, `usb-state`, `recover`), and terminal entry points. |
 | `tools/research/install_mlv2.py`, `reload_mod.py`, `package_mlv2_sd.py`, `upgrade_usb_debugger.py` | RAM-only Mod Loader v2 install, hot-reload, SD-boot `MLV2.TAR` packager, and zero-Senser v1->v2 debugger upgrade. |
-| `tools/research/a6400_sd_boot_rehearsal.py` | Offline rehearsal of the ILCE-6400 FW 2.00 joint SD boot on copies of one camera's `/setting` and `/etc`: `/tmp_bt` fit, installer CLI, SD worker, strikes, log, uninstall; writes a dated PASS or FAIL result. Test: `tests/test_a6400_sd_boot_rehearsal.py`. |
+| `tools/research/a6400_sd_boot_install.py` | ILCE-6400 FW 2.00 SD boot: card preparation, offline dry run, and `install`, `uninstall` and `backup-etc` over the USB debugger (`--transport debugger`, the only open camera path). Test: `tests/test_a6400_sd_boot_install_debugger.py`. |
+| `tools/research/a6400_sd_boot_rehearsal.py` | Offline rehearsal of the ILCE-6400 FW 2.00 joint SD boot on copies of one camera's `/setting` and `/etc`: `/tmp_bt` fit, installer CLI, SD worker, strikes, log, uninstall; writes a dated PASS or FAIL result. Tests: `tests/test_a6400_sd_boot_rehearsal.py`; it shares the fake-camera SD worker harness `tests/mlv2_sd_boot_harness.py` with `tests/test_mlv2_sd_boot_strikes.py`. |
 | `tools/toolchain.json` | Qualified local toolchain pins. |
 
 ---
@@ -535,8 +536,8 @@ Preserved prototypes and probes; nothing here is needed to install mods.
 
 ## 11. Tests: `tests/`
 
-- Flat `tests/test_*.py` (`740` top-level `test_*.py` files / `749` directory entries,
-  `772` `TestCase` modules discovered across subdirectories via `ci_check`
+- Flat `tests/test_*.py` (`768` top-level `test_*.py` files / `777` directory entries,
+  `796` `TestCase` modules discovered across subdirectories via `ci_check`
   `test_discovery_guard`) mirroring tool/module names:
   `tools/research/avcam_image.py` -> `tests/test_avcam_image.py` (incl. `test_vcdcodec_*`,
   `test_spica_*`, `test_idtdmm_*`, `test_dmm_*`, `test_idt_*`, `test_uxcscn_*`,

@@ -78,6 +78,8 @@ def _make_fw200_sd_build(
     shim_addr: int = 0x05662800,
     include_usb_mod: bool = False,
     include_arrivederci: bool = False,
+    joint: bool = False,
+    guard: bytes = b"\x7fELFGUARD_FW200",
 ) -> dict[str, object]:
     (build_dir / "companion").mkdir(parents=True, exist_ok=True)
     (build_dir / "card").mkdir(parents=True, exist_ok=True)
@@ -87,7 +89,7 @@ def _make_fw200_sd_build(
     )
     buf = io.BytesIO()
     members = {
-        "guard": b"\x7fELFGUARD_FW200",
+        "guard": guard,
         "mlv2.req": b"ML2QREQ",
         "core.bin": b"MLCRCORE",
         "MenuTouchFull.mod": b"SMODMTF",
@@ -97,6 +99,10 @@ def _make_fw200_sd_build(
         members["UsbStreamingTest.mod"] = b"SMODUSB"
     if include_arrivederci:
         members["Arrivederci.mod"] = b"SMODARRI"
+    hook = b"\x7fELF\x01\x01\x01" + b"\x00" * 57 + b"HOOKSO"
+    if joint:
+        members["WiFiSync.mod"] = b"SMODWIFISYNC"
+        hook += b"\0/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/setting/mlv2_sd_boot.sh\0"
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
         for name, data in members.items():
             ti = tarfile.TarInfo(name)
@@ -106,7 +112,7 @@ def _make_fw200_sd_build(
     tar_bytes = buf.getvalue()
     tar_sha = inst6400.sha256_bytes(tar_bytes)
     (build_dir / "card" / "MLV2.TAR").write_bytes(tar_bytes)
-    (build_dir / "companion" / inst6400.HOOK_NAME).write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 57 + b"HOOKSO")
+    (build_dir / "companion" / inst6400.HOOK_NAME).write_bytes(hook)
     (build_dir / "companion" / inst6400.READER_NAME).write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 57 + b"CARDREAD")
     (build_dir / "companion" / inst6400.SCRIPT_NAME).write_bytes(
         f"#!/bin/sh\nset -- {tar_sha}\necho ok\n".encode("ascii")
@@ -152,7 +158,7 @@ class SdBootIlce6400WorkerTests(unittest.TestCase):
             script = (bdir / "companion/mlv2_sd_boot.sh").read_text(encoding="ascii")
             payload = (bdir / "card/MLV2.TAR").read_bytes()
             self.assertEqual(script.splitlines()[1], f"set -- {hashlib.sha1(payload).hexdigest()}")
-            self.assertIn("ILCE-6400 FW 2.00 (8.2.6.0) standalone SD worker", script)
+            self.assertIn("ILCE-6400 FW 2.00 (8.2.6.0) SD worker of the standalone and the joint form", script)
             self.assertIn("find_im_pid()", script)
 
 

@@ -44,6 +44,9 @@ OUR_LINE = inst6400.PRELOAD_ENTRY.encode("ascii")
 ETC_DEVICE = "/dev/nflasha10"
 # A synthetic /etc partition of the real size (12,582,912 bytes), not a captured image.
 ETC_IMAGE = bytes(range(256)) * (inst6400.ETC_PARTITION_BYTES // 256)
+JOINT_HOOK_PATHS = (
+    b"/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/setting/mlv2_sd_boot.sh\0"
+)
 INFO_TEXT = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\ntransport=usb_extcmd\n"
     "transports=usb_extcmd,a6400_dbg\nfeature=0x23\nexec_timeout_ms=5000\nmax_data=4064\n"
@@ -231,7 +234,7 @@ class DebuggerTestCase(unittest.TestCase):
         (self.project / "artifacts").mkdir(parents=True)
         self.enterContext(mock.patch.object(inst6400, "PROJECT_ROOT", self.project))
         self.build = self.tmp / "build"
-        _make_fw200_sd_build(self.build)
+        _make_fw200_sd_build(self.build, joint=True)
         self.camera = FakeCamera(self.tmp / "camera")
         make_camera_tree(self.camera.root)
         self.clock = FakeClock()
@@ -665,6 +668,40 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         self.assertEqual(self.camera.ops("push"), [])
         self.assertEqual(setting_files(self.camera.root), before)
 
+    def test_a_build_that_cannot_work_over_the_debugger_is_refused_before_any_call(
+        self,
+    ) -> None:
+        receipt = self.take_backup()
+        cases: tuple[tuple[str, dict[str, Any], bytes, str], ...] = (
+            ("standalone form", {"joint": True}, b"/usr/bin/im.elf\0", "im.elf"),
+            ("no WiFiSync", {}, JOINT_HOOK_PATHS, "WiFiSync.mod"),
+            (
+                "extra member",
+                {"joint": True, "include_arrivederci": True},
+                b"",
+                "Arrivederci.mod",
+            ),
+            # The static guard's size: the package fits the card, not /tmp_bt.
+            ("overfills /tmp_bt", {"joint": True, "guard": b"G" * 620_732}, b"", "1048576"),
+        )
+        for index, (label, options, hook_tail, reason) in enumerate(cases):
+            with self.subTest(label):
+                build = self.tmp / f"build-{index}"
+                _make_fw200_sd_build(build, **options)
+                hook = build / "companion" / inst6400.HOOK_NAME
+                hook.write_bytes(hook.read_bytes() + hook_tail)
+                # The check belongs to the debugger transport; the other modes still take it.
+                inst6400.validate_sd_build(build, allow_arrivederci=True)
+                self.build = build
+                rc, _, err = self.run_main(
+                    self.install_argv(
+                        receipt, "--inert", "--yes", "--allow-arrivederci"
+                    )
+                )
+                self.assertEqual(rc, inst6400.RC_REFUSED)
+                self.assertIn(reason, err)
+                self.assertEqual(self.camera.calls, [])
+
     def test_a_missing_debugger_entry_or_unexpected_preload_is_refused_before_any_change(
         self,
     ) -> None:
@@ -825,6 +862,124 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         self.assertIn("usb_debug_launcher.so", files)
         self.assertEqual(len(self.camera.ops("exec")), 2)
         self.assertEqual(len(self.camera.ops("push")), 1)
+
+
+    def test_uninstall_on_another_firmware_is_refused_before_anything_is_sent(
+        self,
+    ) -> None:
+        argv = ["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"]
+        version = self.camera.root / "version.txt"
+        for label, text in (("other firmware", b"30100_06.2021081003\n"), ("none", None)):
+            with self.subTest(label):
+                version.unlink()
+                if text is not None:
+                    version.write_bytes(text)
+                self.camera.calls.clear()
+                rc, _, err = self.run_main(argv)
+                self.assertEqual(rc, inst6400.RC_REFUSED)
+                self.assertIn("version.txt", err)
+                self.assertIn("nothing was changed on the camera", err)
+                self.assertEqual(self.camera.ops("exec"), [])
+                self.assertEqual(self.camera.ops("push"), [])
+                version.write_bytes(b"restored for the next case\n")
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh and coreutils")
+class InterruptTests(DebuggerTestCase):
+    """Ctrl-C and SIGTERM during a run over the debugger."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receipt = self.take_backup()
+        self.runs = 0
+
+    def signal_on(self, kind: str, match: str, sig: int) -> None:
+        """Send this process ``sig`` at the first ``kind`` call whose arguments hold ``match``."""
+        left = [sig]
+        real = getattr(self.camera, kind)
+
+        def call(*args: object) -> object:
+            if left and any(match in str(arg) for arg in args):
+                os.kill(os.getpid(), left.pop())
+            return real(*args)
+
+        setattr(self.camera, kind, call)
+
+    def run_mode(self, mode: str) -> tuple[int, str, dict[str, Any]]:
+        self.runs += 1
+        out = self.artifacts(f"interrupted-{self.runs}")
+        argv = (
+            self.install_argv(self.receipt, "--inert")
+            if mode == "install"
+            else ["--mode", mode, *OWNER, *DEBUGGER]
+        )
+        rc, _, err = self.run_main([*argv, "--yes", "--output-dir", str(out)])
+        record = json.loads((out / "run-receipt.json").read_text(encoding="utf-8"))
+        return rc, err, record
+
+    def reset_camera(self) -> None:
+        self.camera = FakeCamera(self.tmp / f"camera-{self.runs}")
+        make_camera_tree(self.camera.root)
+
+    def test_an_interrupt_once_the_stage_begins_leaves_the_state_unknown(self) -> None:
+        points = (
+            ("stage exec", "exec", "mkdir"),
+            ("push", "push", "_worker.sh"),
+            ("launch exec", "exec", "</dev/null"),
+            ("done poll", "read", ".done"),
+        )
+        for mode, sig, (label, kind, match) in itertools.product(
+            ("install", "uninstall"), (signal.SIGINT, signal.SIGTERM), points
+        ):
+            with self.subTest(mode=mode, signal=sig.name, at=label):
+                self.reset_camera()
+                self.signal_on(kind, match, sig)
+                rc, err, record = self.run_mode(mode)
+                self.assertEqual(rc, inst6400.RC_UNKNOWN, err)
+                self.assertIn(sig.name, err)
+                self.assertIn("UNKNOWN", err)
+                self.assertIn("do not reboot", err)
+                self.assertIn("/etc/ld.so.preload:", err)
+                self.assertEqual(record["outcome"], "unknown")
+                self.assertTrue(record["state"])
+
+    def test_an_interrupt_before_the_stage_says_nothing_was_changed(self) -> None:
+        for mode, sig in itertools.product(
+            ("install", "uninstall"), (signal.SIGINT, signal.SIGTERM)
+        ):
+            with self.subTest(mode=mode, signal=sig.name):
+                self.reset_camera()
+                self.signal_on("read", "/version.txt", sig)
+                rc, err, record = self.run_mode(mode)
+                self.assertEqual(rc, inst6400.RC_REFUSED)
+                self.assertIn("nothing was changed on the camera", err)
+                self.assertNotIn("UNKNOWN", err)
+                self.assertEqual(self.camera.ops("exec"), [])
+                self.assertEqual(record["outcome"], "refused")
+
+    def test_a_second_interrupt_ends_the_read_back_and_still_writes_the_record(
+        self,
+    ) -> None:
+        self.signal_on("read", ".done", signal.SIGINT)
+        self.signal_on("read", "/setting/mlv2_sd_boot.sh", signal.SIGTERM)
+        rc, err, record = self.run_mode("install")
+        self.assertEqual(rc, inst6400.RC_UNKNOWN)
+        self.assertIn("read-back interrupted", err)
+        self.assertIn("/setting/mlv2_sd_boot_hook.so:", err)  # read before it
+        self.assertEqual(record["outcome"], "unknown")
+
+    def test_the_previous_signal_handlers_are_restored(self) -> None:
+        def mine(_signum: int, _frame: object) -> None:
+            return None
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, mine))
+        self.run_mode("install")
+        self.reset_camera()
+        self.signal_on("exec", "mkdir", signal.SIGTERM)
+        self.run_mode("install")
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.assertIs(signal.getsignal(sig), mine)
 
 
 # Commands the workers use to change state; the sweep fails each call of them in turn.

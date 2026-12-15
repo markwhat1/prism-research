@@ -7,6 +7,7 @@ Spec markwhat1/a6400-wifi#65 (decision 5), ticket #68. Runs the real
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -22,7 +23,9 @@ from tests.mlv2_sd_boot_harness import (
     GUARD_INSTALLED,
     HOST_OVERRIDES,
     MODELLED_APPLETS,
+    OUTCOMES,
     SETTING_WRITES,
+    WORKER,
     BootResult,
     SdBootRig,
     log_with_lines,
@@ -289,7 +292,7 @@ class SdWorkerStrikeTests(unittest.TestCase):
                     rig,
                     result,
                     installs=1,
-                    log=["MLV2_SD_GUARD_RETRY", "MLV2_SD_GUARD_FAILED"],
+                    log=["MLV2_SD_GUARD_FAILED"],
                 )
                 self.assertEqual(rig.strikes(), b"1\n")
 
@@ -450,15 +453,74 @@ class SdWorkerStrikeTests(unittest.TestCase):
         self.assertNotIn("head", CAMERA_BUSYBOX_APPLETS)
         self.assertNotIn("printf", CAMERA_BUSYBOX_APPLETS)
 
-    def test_guard_check_failure_is_not_counted(self) -> None:
-        self.rig.strikes_path.write_bytes(b"1\n")
-        result = self.boot(
-            guard_check_output="STATE hooks=foreign v1_build=-1 shim=zero"
+    def test_guard_check_failure_is_logged_and_not_counted(self) -> None:
+        cases: tuple[tuple[str, dict[str, Any], int], ...] = (
+            (
+                "hooks not stock",
+                {"guard_check_output": "STATE hooks=foreign v1_build=-1 shim=zero"},
+                1,
+            ),
+            ("guard exits 5", {"guard_check_rc": 5}, 5),
         )
-        self.assertFalse(result.installed)
+        for label, plan, rc in cases:
+            with self.subTest(label):
+                rig = self.new_rig()
+                rig.strikes_path.write_bytes(b"1\n")
+                result = self.boot(rig, **plan)
+                self.assertFalse(result.installed)
+                self.assertEqual(result.rc, rc)
+                self.assertEqual(rig.strikes(), b"1\n")
+                self.assertEqual(
+                    rig.log_lines(), [f"{result.boot_id} MLV2_SD_GUARD_CHECK_FAILED"]
+                )
+                self.assertNotIn(("cat", str(rig.strikes_path)), result.busybox_calls)
+                self.assertFalse(result.dirs.stage.exists())
+
+    def test_card_pulled_before_the_strike_costs_no_strike(self) -> None:
+        self.rig.strikes_path.write_bytes(b"1\n")
+        result = self.boot(fail=((0, "timeout 8 *reader --present"),))
+        self.assert_start(
+            self.rig, result, installs=0, log=["MLV2_SD_PACKAGE_UNAVAILABLE"]
+        )
         self.assertEqual(self.rig.strikes(), b"1\n")
-        self.assertEqual(self.rig.log_lines(), [])
-        self.assertNotIn(("cat", str(self.rig.strikes_path)), result.busybox_calls)
+        self.assertFalse(result.dirs.stage.exists())
+
+    def test_card_pulled_after_the_strike_stops_before_guard_install(self) -> None:
+        result = self.boot(fail=((1, "timeout 8 *reader --present"),))
+        self.assert_start(
+            self.rig, result, installs=0, log=["MLV2_SD_PACKAGE_UNAVAILABLE"]
+        )
+        self.assertEqual(self.rig.strikes(), b"1\n")
+        self.assertFalse(result.dirs.mods.exists())
+
+    def test_failed_stage_step_after_the_strike_logs_stage_failed(self) -> None:
+        # A package member under sd-managed/ leaves a directory where the flag file goes.
+        blocked = make_card_tar(
+            {"guard": b"G", "mlv2.req": b"R", "core.bin": b"C", "sd-managed/x": b"X"}
+        )
+        cases: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...] = (
+            ("mods folder", {}, {"fail": ((0, "mkdir *mods"),)}),
+            ("mod move", {}, {"fail": ((0, "mv -f MenuTouchFull.mod *"),)}),
+            ("flag file", {"card_tar": blocked}, {}),
+        )
+        for label, rig_options, plan in cases:
+            with self.subTest(label):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                rig = SdBootRig(Path(tmp.name), clear_secs=6, **rig_options)
+                result = self.boot(rig, **plan)
+                self.assert_start(
+                    rig, result, installs=0, log=["MLV2_SD_STAGE_FAILED"]
+                )
+                self.assertNotEqual(result.rc, 0)
+                self.assertEqual(rig.strikes(), b"1\n")
+                self.assertFalse(result.dirs.mods.exists())
+
+    def test_the_worker_logs_exactly_the_harness_outcomes(self) -> None:
+        logged = re.findall(
+            r"^[^#\n]*\bsd_log (\S+?);?(?:\s|$)", WORKER.read_text(encoding="ascii"), re.M
+        )
+        self.assertEqual(set(logged), set(OUTCOMES))
 
     def test_failed_unpack_step_logs_unpack_failed_and_cleans_up(self) -> None:
         # An archive that ends inside its last member: tar writes the first files, then fails.

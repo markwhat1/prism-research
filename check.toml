@@ -2,14 +2,11 @@
 # #65 (tracked in markwhat1/a6400-wifi). Upstream has no check.toml; this file
 # and scripts/spec65_*.sh are fork-only.
 #
-# Baseline, measured 2026-12-14 on cad-doctor (ticket #66) at 04510e448, which
-# is 475d1fb33 plus this config, its wrappers and one layout-allowlist line:
-# check.py full PASS in 1025 s wall. pytest over tests/: 5777 passed, 1665
-# skipped, 60 deselected (the 60 IDs that fail at base) in 464 s; [run]
-# mlv2 (build, ALL GUARD CASES PASSED, ALL SCENARIOS PASSED) and wifisync-host
-# (checks=528 failures=0) passed. Measured serially, with the ARM toolchain on PATH.
-# These numbers predate ticket #74, which runs 52 of those 60 (the WiFiSync AP
-# tests) and leaves 8 deselected; the next full run replaces them.
+# Baseline, measured 2026-12-14 on cad-doctor at 35a7c2cb4: check.py full PASS.
+# pytest over tests/: 5916 passed, 1665 skipped, 8 deselected (the IDs that
+# fail at base) in 533 s; [run] mlv2 (build, ALL GUARD CASES PASSED, ALL
+# SCENARIOS PASSED) and wifisync-host (checks=535 failures=0) passed. Measured
+# serially, with the ARM toolchain on PATH.
 #
 # Workers run `check.py quick --base spec/65-autostart`; the coordinator runs
 # `check.py full`, which is spec65_check_full.sh (structural checks and pytest
@@ -50,12 +47,17 @@ max_skips = 1665
 "tools/research/a6400_sd_boot_install.py" = [
     "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_a6400_sd_boot_install_debugger.py",
+    "tests/test_a6400_sd_boot_rehearsal.py",
 ]
-"tools/research/package_mlv2_sd.py" = ["tests/test_mlv2_sd_boot_ilce6400.py"]
+"tools/research/package_mlv2_sd.py" = [
+    "tests/test_mlv2_sd_boot_ilce6400.py",
+    "tests/test_a6400_sd_boot_rehearsal.py",
+]
 "tools/research/a6400_sd_boot_rehearsal.py" = ["tests/test_a6400_sd_boot_rehearsal.py"]
 # The SD worker host harness the strike tests and the rehearsal share.
 "tests/mlv2_sd_boot_harness.py" = [
     "tests/test_mlv2_sd_boot_strikes.py",
+    "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_a6400_sd_boot_rehearsal.py",
 ]
 # The nine modules of the survey's wifisync set (237 run, 18 skipped at
@@ -68,4 +70,8 @@ max_skips = 1665
 "tools/native_camera/mlv2/*" = "bash scripts/spec65_scripts.sh mlv2"
 "tools/research/package_mlv2_sd.py" = "bash scripts/spec65_scripts.sh mlv2"
 "tools/research/pack_mod_v2.py" = "bash scripts/spec65_scripts.sh mlv2"
-"mods/wifisync/*" = "bash scripts/spec65_scripts.sh wifisync-host"
+# The joint build in the mlv2 suite builds WiFiSync with mods/wifisync/build_wsl.sh.
+"mods/wifisync/*" = [
+    "bash scripts/spec65_scripts.sh wifisync-host",
+    "bash scripts/spec65_scripts.sh mlv2",
+]

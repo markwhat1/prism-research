@@ -1,8 +1,9 @@
 #!/bin/sh
-# ILCE-6400 FW 2.00 (8.2.6.0) standalone SD worker, started by mlv2_sd_boot_hook.so
-# (built with MLV2_TARGET_ILCE6400_STANDALONE, matching /usr/bin/im.elf or
-# /setting/a6400_usb_debugd.elf) through /etc/ld.so.preload. The package builder
-# pins the archive digest with "set -- <sha256>" right after this header
+# ILCE-6400 FW 2.00 (8.2.6.0) SD worker of the standalone and the joint form, started
+# by mlv2_sd_boot_hook.so through /etc/ld.so.preload. The joint hook acts only in
+# /setting/a6400_usb_debugd.elf; the standalone one (built with
+# MLV2_TARGET_ILCE6400_STANDALONE) also in /usr/bin/im.elf. The package builder pins the
+# archive digest with "set -- <digest>" right after this header
 # (tools/research/package_mlv2_sd.py convention).
 #
 # Persistent state (spec markwhat1/a6400-wifi#65, decision 5). The worker's only
@@ -179,6 +180,9 @@ umask 077
 "$bb" mkdir "$stage" || exit 0
 owns_mods=0
 guard_started=0
+# 1 from the counted strike to guard install: an exit in between logs its outcome
+# in cleanup, so no strike goes without a log line.
+staging=0
 find_im_pid() {
     found=""
     for c in "$proc"/[0-9]*/comm; do
@@ -193,6 +197,7 @@ find_im_pid() {
     echo "$found"
 }
 cleanup() {
+    if [ "$staging" -eq 1 ]; then sd_log MLV2_SD_STAGE_FAILED; fi
     if [ "$guard_started" -eq 1 ]; then
         : > "$stage/sd-disabled"
     else
@@ -251,13 +256,18 @@ if ! verify_tar ||
     sd_log MLV2_SD_UNPACK_FAILED
     exit 1
 fi
-"$guard" check mlv2.req > check.log
-"$bb" cat check.log
-if ! "$bb" grep -q '^STATE hooks=stock v1_build=-1 shim=zero$' check.log; then
-    "$bb" rm -f check.log
-    exit 1
+rc=0
+"$guard" check mlv2.req > check.log || rc=$?
+"$bb" cat check.log || :
+if [ "$rc" -eq 0 ] &&
+    ! "$bb" grep -q '^STATE hooks=stock v1_build=-1 shim=zero$' check.log; then
+    rc=1
 fi
-"$bb" rm -f check.log
+"$bb" rm -f check.log || :
+if [ "$rc" -ne 0 ]; then
+    sd_log MLV2_SD_GUARD_CHECK_FAILED
+    exit "$rc"
+fi
 # Strike counter. It protects only against failures after its increment:
 # failures in the preload, the reader, the extraction or guard check happen
 # before it and are not counted.
@@ -269,10 +279,17 @@ if [ "$strikes" -ge 2 ]; then
     sd_log MLV2_SD_STRIKE_STOP
     exit 0
 fi
+# A card pulled by now costs no strike.
+if ! run_tmo "$reader" --present; then
+    echo MLV2_SD_PACKAGE_UNAVAILABLE
+    sd_log MLV2_SD_PACKAGE_UNAVAILABLE
+    exit 0
+fi
 if ! write_strikes $((strikes + 1)); then
     sd_log MLV2_SD_STRIKE_STOP
     exit 1
 fi
+staging=1
 if [ ! -d "$mods" ]; then
     "$bb" mkdir "$mods"
     owns_mods=1
@@ -281,9 +298,16 @@ for item in *.mod *.rle sabin grain; do
     [ -e "$item" ] || continue
     "$bb" mv -f "$item" "$mods/$item"
 done
-run_tmo "$reader" --present
 : > sd-managed
+# Again right before guard install, which must not run with the card gone.
+if ! run_tmo "$reader" --present; then
+    staging=0
+    echo MLV2_SD_PACKAGE_UNAVAILABLE
+    sd_log MLV2_SD_PACKAGE_UNAVAILABLE
+    exit 0
+fi
 guard_started=1
+staging=0
 # One retry, in the same start and on the same strike, when the guard could not
 # stop every im.elf thread and let them all go again: nothing was written then.
 # The guard exits 1 for every failure, so this run's lines in the receipt tell.
@@ -291,9 +315,9 @@ rc=0
 receipt_lines=$("$bb" wc -l < receipt) || receipt_lines=""
 "$guard" install mlv2.req || rc=$?
 if [ "$rc" -ne 0 ] && freeze_missed "${receipt_lines##* }"; then
-    sd_log MLV2_SD_GUARD_RETRY
     "$bb" sleep 1
     if [ -n "$im_start" ] && [ "$(proc_start "$im_pid" || true)" = "$im_start" ]; then
+        sd_log MLV2_SD_GUARD_RETRY
         rc=0
         "$guard" install mlv2.req || rc=$?
     fi
