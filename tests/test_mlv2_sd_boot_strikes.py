@@ -16,6 +16,10 @@ from typing import Any
 from tests.mlv2_sd_boot_harness import (
     CAMERA_BUSYBOX_APPLETS,
     GUARD_CHECK_OK,
+    GUARD_FREEZE_93,
+    GUARD_FREEZE_93_NOT_RESUMED,
+    GUARD_FREEZE_95,
+    GUARD_INSTALLED,
     HOST_OVERRIDES,
     MODELLED_APPLETS,
     SETTING_WRITES,
@@ -29,6 +33,9 @@ HOST_OK = os.name != "nt" and all(
     shutil.which(tool)
     for tool in ("sh", "sha256sum", "tar", "cut", "grep", "sed", "tail", "wc")
 )
+
+
+INSTALL_CALL = ("guard", "install", "mlv2.req")
 
 
 @unittest.skipUnless(HOST_OK, "needs a POSIX sh and coreutils")
@@ -71,7 +78,10 @@ class SdWorkerStrikeTests(unittest.TestCase):
         result = self.boot(im_exit_at=3)
         self.assertTrue(result.installed, result)
         self.assertEqual(self.rig.strikes(), b"1\n")
-        self.assertEqual(result.receipt, f"{GUARD_CHECK_OK}\nMLV2_SD_INSTALLED\n")
+        self.assertEqual(
+            result.receipt,
+            f"{GUARD_CHECK_OK}\n{GUARD_INSTALLED}\nMLV2_SD_INSTALLED\n",
+        )
 
     def test_strikes_1_installs_and_writes_2(self) -> None:
         self.rig.strikes_path.write_bytes(b"1\n")
@@ -155,7 +165,10 @@ class SdWorkerStrikeTests(unittest.TestCase):
             ],
         )
         # The receipt keeps its outcomes; the clear is only in the persistent log.
-        self.assertEqual(result.receipt, f"{GUARD_CHECK_OK}\nMLV2_SD_INSTALLED\n")
+        self.assertEqual(
+            result.receipt,
+            f"{GUARD_CHECK_OK}\n{GUARD_INSTALLED}\nMLV2_SD_INSTALLED\n",
+        )
 
     def test_im_elf_exiting_before_clear_interval_keeps_strikes(self) -> None:
         self.rig.strikes_path.write_bytes(b"1\n")
@@ -179,8 +192,8 @@ class SdWorkerStrikeTests(unittest.TestCase):
         self.assertEqual(self.rig.log_lines(), [f"{result.boot_id} MLV2_SD_INSTALLED"])
 
     def test_failed_guard_install_logs_guard_failed_not_installed(self) -> None:
-        result = self.boot(guard_install_rc=1)
-        self.assertIn(("guard", "install", "mlv2.req"), result.guard_calls)
+        result = self.boot(guard_installs=(GUARD_FREEZE_95,))
+        self.assertIn(INSTALL_CALL, result.guard_calls)
         self.assertNotEqual(result.rc, 0)
         self.assertEqual(
             self.rig.log_lines(), [f"{result.boot_id} MLV2_SD_GUARD_FAILED"]
@@ -190,6 +203,104 @@ class SdWorkerStrikeTests(unittest.TestCase):
         # The receipt survives (guard install started) and never claims an install.
         self.assertIsNotNone(result.receipt)
         self.assertNotIn("MLV2_SD_INSTALLED", result.receipt or "")
+
+    def assert_start(
+        self, rig: SdBootRig, result: BootResult, *, installs: int, log: list[str]
+    ) -> None:
+        """The start ran guard install this often and logged exactly these outcomes."""
+        self.assertEqual(result.guard_calls.count(INSTALL_CALL), installs)
+        mine = [line for line in rig.log_lines() if line.startswith(result.boot_id)]
+        self.assertEqual(mine, [f"{result.boot_id} {outcome}" for outcome in log])
+
+    def test_freeze_failure_is_retried_once_and_the_start_counts_once(self) -> None:
+        result = self.boot(
+            guard_installs=(GUARD_FREEZE_93, GUARD_INSTALLED), im_exit_at=3
+        )
+        self.assert_start(
+            self.rig,
+            result,
+            installs=2,
+            log=["MLV2_SD_GUARD_RETRY", "MLV2_SD_INSTALLED"],
+        )
+        self.assertEqual(self.rig.strikes(), b"1\n")
+        self.assertIn(("sleep", "1"), result.busybox_calls)
+        # Both runs' output is in the receipt.
+        self.assertEqual(
+            result.receipt,
+            f"{GUARD_CHECK_OK}\n{GUARD_FREEZE_93}\n{GUARD_INSTALLED}\nMLV2_SD_INSTALLED\n",
+        )
+
+    def test_retried_start_clears_its_strike_after_the_hold(self) -> None:
+        result = self.boot(
+            guard_installs=(GUARD_FREEZE_93, GUARD_INSTALLED), im_exit_at=20
+        )
+        self.assert_start(
+            self.rig,
+            result,
+            installs=2,
+            log=["MLV2_SD_GUARD_RETRY", "MLV2_SD_INSTALLED", "MLV2_SD_STRIKES_CLEARED"],
+        )
+        self.assertEqual(self.rig.strikes(), b"0\n")
+
+    def test_second_guard_failure_is_final(self) -> None:
+        for label, second in (
+            ("freeze again", GUARD_FREEZE_93),
+            ("another failure", GUARD_FREEZE_95),
+        ):
+            with self.subTest(label):
+                rig = self.new_rig()
+                # A third run would install.
+                result = self.boot(
+                    rig, guard_installs=(GUARD_FREEZE_93, second, GUARD_INSTALLED)
+                )
+                self.assert_start(
+                    rig,
+                    result,
+                    installs=2,
+                    log=["MLV2_SD_GUARD_RETRY", "MLV2_SD_GUARD_FAILED"],
+                )
+                self.assertEqual(result.rc, 1)
+                self.assertEqual(rig.strikes(), b"1\n")
+
+    def test_other_first_failures_are_not_retried(self) -> None:
+        for label, first in (
+            ("another freeze failure", GUARD_FREEZE_95),
+            ("threads not let go", GUARD_FREEZE_93_NOT_RESUMED),
+            ("no resume line", "MLV2_RESULT=-93 freeze"),
+            ("result line not exact", f"{GUARD_FREEZE_93} x"),
+        ):
+            with self.subTest(label):
+                rig = self.new_rig()
+                result = self.boot(rig, guard_installs=(first, GUARD_INSTALLED))
+                self.assert_start(rig, result, installs=1, log=["MLV2_SD_GUARD_FAILED"])
+                self.assertEqual(rig.strikes(), b"1\n")
+
+    def test_im_elf_changed_during_the_wait_gets_no_second_run(self) -> None:
+        for label, plan in (
+            ("exited", {"im_exit_at": 1}),
+            ("PID reused", {"im_pid_reused_at": 1}),
+        ):
+            with self.subTest(label):
+                rig = self.new_rig()
+                result = self.boot(
+                    rig, guard_installs=(GUARD_FREEZE_93, GUARD_INSTALLED), **plan
+                )
+                self.assert_start(
+                    rig,
+                    result,
+                    installs=1,
+                    log=["MLV2_SD_GUARD_RETRY", "MLV2_SD_GUARD_FAILED"],
+                )
+                self.assertEqual(rig.strikes(), b"1\n")
+
+    def test_two_starts_that_fail_their_retry_stop_the_third(self) -> None:
+        for strikes in (b"1\n", b"2\n"):
+            result = self.boot(guard_installs=(GUARD_FREEZE_93,))
+            self.assertEqual(result.guard_calls.count(INSTALL_CALL), 2)
+            self.assertEqual(self.rig.strikes(), strikes)
+        third = self.boot()
+        self.assert_start(self.rig, third, installs=0, log=["MLV2_SD_STRIKE_STOP"])
+        self.assertEqual(self.rig.strikes(), b"2\n")
 
     def test_each_outcome_logs_one_boot_id_line(self) -> None:
         # (outcome, plan, the log's lines after the boot as outcomes, the receipt's outcome lines).
@@ -235,7 +346,7 @@ class SdWorkerStrikeTests(unittest.TestCase):
             ),
             (
                 "guard install failed",
-                {"guard_install_rc": 1},
+                {"guard_installs": (GUARD_FREEZE_95,)},
                 ["MLV2_SD_GUARD_FAILED"],
                 [],
             ),

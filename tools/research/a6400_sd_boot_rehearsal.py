@@ -841,7 +841,7 @@ class Rehearsal:
         expect(
             mods == want, f"the mods folder holds {sorted(mods)}, not {sorted(want)}"
         )
-        second = self.start(rig, guard_install_rc=1)
+        second = self.start(rig, guard_installs=(harness.GUARD_FREEZE_95,))
         self.expect_outcomes(rig, second, ["MLV2_SD_GUARD_FAILED"])
         self.expect_strikes(rig, b"2\n")
         for _ in range(2):

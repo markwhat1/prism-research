@@ -64,11 +64,33 @@ BOOT_LOG = "mlv2_sd_boot.log"
 # The worker's only permitted /setting writes: the two files and their replacements.
 SETTING_WRITES = frozenset({STRIKES, BOOT_LOG, f"{STRIKES}.tmp", f"{BOOT_LOG}.tmp"})
 GUARD_CHECK_OK = "STATE hooks=stock v1_build=-1 shim=zero"
+# What mlv2_guard.c prints for one `guard install`. GUARD_INSTALLED is boot 7 of the
+# emulated camera (ticket #72) and GUARD_FREEZE_93 is boot 4; the other two are the
+# same lines with the codes freeze() and resume() give those failures. Exit code: 0
+# for MLV2_RESULT=0, else 1, as main() returns.
+_GUARD_TARGET = "TARGET /proc/321 view_bias=fdb54000 testcmd_bias=ff721000"
+GUARD_INSTALLED = (
+    f"{_GUARD_TARGET}\n"
+    "FREEZE threads=173\n"
+    "STATE hooks=stock v1_build=-1 shim=zero\n"
+    "INSTALLED shim=04d83800..04d83c90 hooks=04d83b85,04d83bd5,04d83be5\n"
+    "RESUME count=173 result=0\n"
+    "MLV2_RESULT=0 changed=1"
+)
+# A thread could not be attached, and every thread stopped so far was let go.
+GUARD_FREEZE_93 = f"{_GUARD_TARGET}\nRESUME count=160 result=0\nMLV2_RESULT=-93 freeze"
+# The same, but a stopped thread could not be let go.
+GUARD_FREEZE_93_NOT_RESUMED = (
+    f"{_GUARD_TARGET}\nRESUME count=159 result=-92\nMLV2_RESULT=-93 freeze"
+)
+# The thread list changed during the freeze: another failure, with a clean resume.
+GUARD_FREEZE_95 = f"{_GUARD_TARGET}\nRESUME count=173 result=0\nMLV2_RESULT=-95 freeze"
 OUTCOMES = (
     "MLV2_SD_NOT_READY",
     "MLV2_SD_PACKAGE_UNAVAILABLE",
     "MLV2_SD_UNPACK_FAILED",
     "MLV2_SD_STRIKE_STOP",
+    "MLV2_SD_GUARD_RETRY",
     "MLV2_SD_GUARD_FAILED",
     "MLV2_SD_INSTALLED",
     "MLV2_SD_STRIKES_CLEARED",
@@ -236,7 +258,8 @@ exit 2
 
 _GUARD = (
     r"""#!/bin/sh
-# Guard stand-in: prints the planned check state and returns the planned codes.
+# Guard stand-in: prints the planned check state and install output, and returns the
+# codes that go with them. Install runs past the plan repeat its last one.
 ctl=${MLV2_SD_HARNESS_CTL:?}
 PATH=${MLV2_SD_HARNESS_PATH:?}
 """
@@ -250,7 +273,13 @@ case "${1:-}" in
         exit "$rc"
         ;;
     install)
-        read -r rc < "$ctl/guard.install_rc"
+        n=0
+        if [ -f "$ctl/guard.installs" ]; then read -r n < "$ctl/guard.installs"; fi
+        n=$((n + 1))
+        if [ ! -f "$ctl/guard.install_out.$n" ]; then n=$((n - 1)); fi
+        echo "$n" > "$ctl/guard.installs"
+        cat "$ctl/guard.install_out.$n"
+        read -r rc < "$ctl/guard.install_rc.$n"
         exit "$rc"
         ;;
 esac
@@ -330,7 +359,8 @@ class BootPlan:
     stop_ack_at: int | None = None
     guard_check_output: str = GUARD_CHECK_OK
     guard_check_rc: int = 0
-    guard_install_rc: int = 0
+    # What each `guard install` run of the boot prints, in order; the exit code follows from it.
+    guard_installs: tuple[str, ...] = (GUARD_INSTALLED,)
     # Injected BusyBox failures: (calls to let through first, shell glob over "applet args...").
     fail: tuple[tuple[int, str], ...] = ()
     # Whether /proc/sys/kernel/random/boot_id exists.
@@ -665,9 +695,12 @@ class SdBootRig:
         (dirs.ctl / "guard.check_rc").write_text(
             f"{plan.guard_check_rc}\n", encoding="ascii"
         )
-        (dirs.ctl / "guard.install_rc").write_text(
-            f"{plan.guard_install_rc}\n", encoding="ascii"
-        )
+        for n, output in enumerate(plan.guard_installs, start=1):
+            (dirs.ctl / f"guard.install_out.{n}").write_text(
+                output + "\n", encoding="ascii"
+            )
+            rc = 0 if "\nMLV2_RESULT=0 " in output else 1
+            (dirs.ctl / f"guard.install_rc.{n}").write_text(f"{rc}\n", encoding="ascii")
         if plan.fail:
             (dirs.ctl / "fail").write_text(
                 "".join(f"{skip} {pattern}\n" for skip, pattern in plan.fail),

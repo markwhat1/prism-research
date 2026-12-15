@@ -147,6 +147,15 @@ proc_start() {
     case "${20}" in '' | *[!0-9]*) return 1 ;; esac
     echo "${20}"
 }
+# Whether the guard run that began after line $1 of the receipt failed to attach
+# to a thread (-93) and then detached from every thread it had stopped. The
+# guard ignores a failed detach there, so its RESUME line has to say 0.
+freeze_missed() {
+    case "$1" in '' | *[!0-9]*) return 1 ;; esac
+    guard_out=$("$bb" tail -n "+$(($1 + 1))" receipt) || return 1
+    echo "$guard_out" | "$bb" grep -qx 'MLV2_RESULT=-93 freeze' &&
+        echo "$guard_out" | "$bb" grep -qx 'RESUME count=[0-9][0-9]* result=0'
+}
 # The card's block device; a host-mode fake device is a plain file.
 card_dev_present() {
     if [ "$host" -eq 1 ]; then
@@ -275,8 +284,20 @@ done
 run_tmo "$reader" --present
 : > sd-managed
 guard_started=1
+# One retry, in the same start and on the same strike, when the guard could not
+# stop every im.elf thread and let them all go again: nothing was written then.
+# The guard exits 1 for every failure, so this run's lines in the receipt tell.
 rc=0
+receipt_lines=$("$bb" wc -l < receipt) || receipt_lines=""
 "$guard" install mlv2.req || rc=$?
+if [ "$rc" -ne 0 ] && freeze_missed "${receipt_lines##* }"; then
+    sd_log MLV2_SD_GUARD_RETRY
+    "$bb" sleep 1
+    if [ -n "$im_start" ] && [ "$(proc_start "$im_pid" || true)" = "$im_start" ]; then
+        rc=0
+        "$guard" install mlv2.req || rc=$?
+    fi
+fi
 if [ "$rc" -ne 0 ]; then
     sd_log MLV2_SD_GUARD_FAILED
     exit "$rc"
