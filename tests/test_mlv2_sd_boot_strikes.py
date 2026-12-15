@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from tests.mlv2_sd_boot_harness import (
     CAMERA_BUSYBOX_APPLETS,
@@ -351,12 +352,13 @@ class SdWorkerStrikeTests(unittest.TestCase):
     def test_failed_unpack_step_logs_unpack_failed_and_cleans_up(self) -> None:
         # An archive that ends inside its last member: tar writes the first files, then fails.
         whole = make_card_tar({"guard": b"G" * 600, "core.bin": b"C" * 60_000})
-        for label, rig_options, plan in (
+        cases: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...] = (
             ("digest mismatch", {"digest": "0" * 64}, {}),
             ("archive cut short", {"card_tar": whole[:20_000]}, {}),
             ("tar", {}, {"fail": ((0, "tar -xf card.tar"),)}),
             ("chmod", {}, {"fail": ((0, "chmod 700 guard"),)}),
-        ):
+        )
+        for label, rig_options, plan in cases:
             with self.subTest(label):
                 tmp = tempfile.TemporaryDirectory()
                 self.addCleanup(tmp.cleanup)
