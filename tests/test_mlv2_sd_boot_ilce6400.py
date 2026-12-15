@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
-import re
 import shutil
 import struct
 import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest import mock
+from collections.abc import Callable
+from pathlib import Path
 
 from project_paths import PROJECT_ROOT
 from tests.mlv2_sd_boot_harness import make_card_tar
@@ -505,24 +503,21 @@ class Ilce6400InstallerTests(unittest.TestCase):
 
             setting = tdir / "setting"
             etc = tdir / "etc"
-            stage = tdir / "stage"
+            nonce = "a" * 32
+            tmp_bt = tdir / "tmp_bt"
+            stage = tmp_bt / "a6400_sdboot" / nonce
             setting.mkdir()
             etc.mkdir()
-            stage.mkdir()
+            stage.mkdir(parents=True)
             (setting / "Backup.bin").write_bytes(b"BACKUP")
             (setting / "disable_sd_boot").write_bytes(b"1")
             (etc / "toprc").write_bytes(b"TOPRC")
-            other = f"{inst6400.DEBUGGER_PRELOAD_ENTRY}\n/setting/other_lib.so\n"
-            (etc / "ld.so.preload").write_text(other, encoding="ascii")
+            debugger_only = f"{inst6400.DEBUGGER_PRELOAD_ENTRY}\n"
+            (etc / "ld.so.preload").write_text(debugger_only, encoding="ascii")
 
-            nonce = "a" * 32
             companions = info["companions"]
-            for key, st_name in (
-                ("hook", f"sdboot_{nonce}_hook"),
-                ("sh", f"sdboot_{nonce}_sh"),
-                ("read", f"sdboot_{nonce}_read"),
-            ):
-                (stage / st_name).write_bytes(
+            for key in ("hook", "sh", "read"):
+                (stage / key).write_bytes(
                     Path(str(companions[key]["path"])).read_bytes()
                 )
 
@@ -531,28 +526,22 @@ class Ilce6400InstallerTests(unittest.TestCase):
             )
             uninst_sh = inst6400.build_worker_script(mode="uninstall", nonce=nonce)
 
-            lock = tdir / "sdboot.lock"
-
             def stage_preload(change: Callable[[bytes], bytes]) -> None:
-                lock.mkdir()  # the worker before gave it up
-                (lock / "nonce").write_text(f"{nonce}\n", encoding="ascii")
-                original = (etc / "ld.so.preload").read_bytes()
-                (stage / f"sdboot_{nonce}_preload_original").write_bytes(original)
-                (stage / f"sdboot_{nonce}_preload_expected").write_bytes(
-                    change(original)
+                (tmp_bt / "a6400_sdboot.run").write_text(
+                    f"open {nonce}\n", encoding="ascii"
                 )
+                original = (etc / "ld.so.preload").read_bytes()
+                (stage / "preload_original").write_bytes(original)
+                (stage / "preload_expected").write_bytes(change(original))
 
-            done_file = stage / f"sdboot_{nonce}.done"
-            out_log = stage / "out.txt"
+            done_file = stage / "done"
             env = dict(
                 os.environ,
                 MLV2_TEST_SETTING_ROOT=str(setting),
                 MLV2_TEST_ETC_ROOT=str(etc),
-                MLV2_TEST_STAGE_DIR=str(stage),
-                MLV2_TEST_DONE_FILE=str(done_file),
-                MLV2_TEST_OUT_LOG=str(out_log),
-                MLV2_TEST_LOCK=str(lock),
+                MLV2_TEST_TMP_BT=str(tmp_bt),
                 MLV2_TEST_SKIP_MOUNT_CHECK="1",
+                MLV2_TEST_NO_BUSYBOX="1",
             )
             stage_preload(inst6400.preload_with_entry)
             subprocess.run(["sh", "-c", inst_sh.decode("ascii")], env=env, check=True)
@@ -563,7 +552,7 @@ class Ilce6400InstallerTests(unittest.TestCase):
             self.assertFalse((setting / "disable_sd_boot").exists())
             self.assertEqual(
                 (etc / "ld.so.preload").read_text(encoding="ascii"),
-                f"{other}{inst6400.PRELOAD_ENTRY}\n",
+                f"{debugger_only}{inst6400.PRELOAD_ENTRY}\n",
             )
 
             stage_preload(inst6400.preload_without_entry)
@@ -572,7 +561,9 @@ class Ilce6400InstallerTests(unittest.TestCase):
                 done_file.read_text(encoding="ascii").strip(),
                 f"__A6400_SDBOOT_DONE__:{nonce}:UNINSTALLED",
             )
-            self.assertEqual((etc / "ld.so.preload").read_text(encoding="ascii"), other)
+            self.assertEqual(
+                (etc / "ld.so.preload").read_text(encoding="ascii"), debugger_only
+            )
             self.assertFalse((setting / inst6400.HOOK_NAME).exists())
             self.assertFalse((setting / inst6400.SCRIPT_NAME).exists())
             self.assertFalse((setting / inst6400.READER_NAME).exists())
