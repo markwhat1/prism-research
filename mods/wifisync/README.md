@@ -628,6 +628,14 @@ goes on the card by hand (step 1). Without it the access point uses a published 
 **Turn WiFiSync OFF before powering the camera off.** OFF drops the AP,
 unloads `bcmdhd` and drives WL_REG_ON low.
 
+### Auto-start from the MLv2 SD package (`autostart_no_cfg`)
+
+When the MLv2 SD worker installs the loader from the card's `MLV2.TAR` (the ILCE-6400 SD boot), it writes `/tmp_bt/mlv2/sd-managed` before `guard install`, and the loader switches a WiFiSync packed with its auto-on flag ON at the first menu root event. WiFiSync takes the first ON of the boot (no `/tmp_bt/wifisync/on_seen` yet) while `sd-managed` exists as that auto-start and logs `sd_autostart 1`. If `A:/mods/wifisync.cfg` is missing, empty or unreadable, it logs `autostart_no_cfg 0` in `/tmp_bt/mods/wifisync.log` and refuses that ON before any AP or STA start, so an auto-start never brings up the default hotspot. A STA overlay file (`ws_sta.cfg`, `wifisync_sta.cfg`) alone does not count. `config_default 0` before `autostart_no_cfg` means the file was missing; neither `config_sd` nor `config_default` means it was empty or its read failed.
+
+Every first ON writes `on_seen` (RAM: a battery pull clears it), refused or not. Any later ON in the same boot works as before, default hotspot included, and so does every ON without `sd-managed` (a Mod Manager install). If `on_seen` cannot be written (`on_seen_write_failed`), every ON of that boot counts as the first.
+
+The loader marks WiFiSync ON before it calls the mod, and the mod cannot report a refusal back, so after `autostart_no_cfg` the Mods tab still shows WiFiSync ON. The displayed ON state alone does not show that WiFiSync is running: look for `mod_active` in the log, or for an answer on `/status`. To start it by hand on the hotspot after a refusal, switch WiFiSync OFF and then ON again in the Mods tab.
+
 ## Protocol (TCP `:8765`, no TLS — WPA2-CCMP protects the link)
 
 | Endpoint | Method | Purpose |
