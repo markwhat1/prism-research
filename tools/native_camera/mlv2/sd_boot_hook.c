@@ -51,7 +51,7 @@ __attribute__((constructor)) static void launch(void) {
     if (n != (long)(sizeof(TARGET_DEBUGGER) - 1) || !eq_n(exe, TARGET_DEBUGGER, n) ||
 #endif
         sc0(199 /* SYS_getuid32 */) != 0 ||
-        sc2(33 /* SYS_access */, (long)DISABLE_FLAG, 0 /* F_OK */) == 0 ||
+        sc2(33 /* SYS_access */, (long)DISABLE_FLAG, 0 /* F_OK */) != -2 /* -ENOENT: launch on nothing else */ ||
         sc2(33 /* SYS_access */, (long)WORKER, 4 /* R_OK */) != 0)
         return;
 
