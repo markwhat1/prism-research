@@ -21,6 +21,7 @@ from tests.mlv2_sd_boot_harness import (
     BootResult,
     SdBootRig,
     log_with_lines,
+    make_card_tar,
 )
 
 HOST_OK = os.name != "nt" and all(
@@ -346,6 +347,37 @@ class SdWorkerStrikeTests(unittest.TestCase):
         self.assertEqual(self.rig.strikes(), b"1\n")
         self.assertEqual(self.rig.log_lines(), [])
         self.assertNotIn(("cat", str(self.rig.strikes_path)), result.busybox_calls)
+
+    def test_failed_unpack_step_logs_unpack_failed_and_cleans_up(self) -> None:
+        # An archive that ends inside its last member: tar writes the first files, then fails.
+        whole = make_card_tar({"guard": b"G" * 600, "core.bin": b"C" * 60_000})
+        for label, rig_options, plan in (
+            ("digest mismatch", {"digest": "0" * 64}, {}),
+            ("archive cut short", {"card_tar": whole[:20_000]}, {}),
+            ("tar", {}, {"fail": ((0, "tar -xf card.tar"),)}),
+            ("chmod", {}, {"fail": ((0, "chmod 700 guard"),)}),
+        ):
+            with self.subTest(label):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                rig = SdBootRig(Path(tmp.name), clear_secs=6, **rig_options)
+                rig.strikes_path.write_bytes(b"1\n")
+                result = self.boot(rig, **plan)
+                self.assertEqual(
+                    rig.log_lines(), [f"{result.boot_id} MLV2_SD_UNPACK_FAILED"]
+                )
+                self.assertNotEqual(result.rc, 0)
+                self.assertEqual(result.guard_calls, ())
+                self.assertEqual(rig.strikes(), b"1\n")
+                self.assertFalse(result.dirs.stage.exists())
+                self.assertFalse(result.dirs.mods.exists())
+
+    def test_failed_unpack_on_a_first_start_leaves_no_strike_file(self) -> None:
+        result = self.boot(fail=((0, "tar -xf card.tar"),))
+        self.assertEqual(
+            self.rig.log_lines(), [f"{result.boot_id} MLV2_SD_UNPACK_FAILED"]
+        )
+        self.assertIsNone(self.rig.strikes())
 
     def test_two_failed_starts_then_strike_stop(self) -> None:
         # Two starts in a row where im.elf dies before the clear interval, then a third boot.

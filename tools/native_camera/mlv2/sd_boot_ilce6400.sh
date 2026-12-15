@@ -233,10 +233,15 @@ while :; do
     "$bb" sleep 1
 done
 cd "$stage"
-verify_tar
-"$bb" tar -xf card.tar
-"$bb" rm -f card.tar
-"$bb" chmod 700 guard
+# The outcome goes to the /setting log only: a full /tmp_bt is one cause, and the
+# receipt is there. Not a strike: guard install has not been tried.
+if ! verify_tar ||
+    ! "$bb" tar -xf card.tar ||
+    ! "$bb" rm -f card.tar ||
+    ! "$bb" chmod 700 guard; then
+    sd_log MLV2_SD_UNPACK_FAILED
+    exit 1
+fi
 "$guard" check mlv2.req > check.log
 "$bb" cat check.log
 if ! "$bb" grep -q '^STATE hooks=stock v1_build=-1 shim=zero$' check.log; then
