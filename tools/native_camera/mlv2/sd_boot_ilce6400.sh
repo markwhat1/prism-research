@@ -316,6 +316,12 @@ receipt_lines=$("$bb" wc -l < receipt) || receipt_lines=""
 "$guard" install mlv2.req || rc=$?
 if [ "$rc" -ne 0 ] && freeze_missed "${receipt_lines##* }"; then
     "$bb" sleep 1
+    # The card may have gone during the wait. The strike of this start stays.
+    if ! run_tmo "$reader" --present; then
+        echo MLV2_SD_PACKAGE_UNAVAILABLE
+        sd_log MLV2_SD_PACKAGE_UNAVAILABLE
+        exit 0
+    fi
     if [ -n "$im_start" ] && [ "$(proc_start "$im_pid" || true)" = "$im_start" ]; then
         sd_log MLV2_SD_GUARD_RETRY
         rc=0

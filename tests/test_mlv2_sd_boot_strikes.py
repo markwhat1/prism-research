@@ -296,6 +296,28 @@ class SdWorkerStrikeTests(unittest.TestCase):
                 )
                 self.assertEqual(rig.strikes(), b"1\n")
 
+    def test_card_pulled_before_the_retry_gets_no_second_run(self) -> None:
+        # The card goes during the sleep between the two tries; a second run would install.
+        pulled = {
+            "guard_installs": (GUARD_FREEZE_93, GUARD_INSTALLED),
+            "card_removed_at": 1,
+        }
+        for strikes in (b"1\n", b"2\n"):
+            result = self.boot(**pulled)
+            self.assert_start(
+                self.rig, result, installs=1, log=["MLV2_SD_PACKAGE_UNAVAILABLE"]
+            )
+            self.assertEqual(result.rc, 0)
+            # The strike counted before the first try stays.
+            self.assertEqual(self.rig.strikes(), strikes)
+            self.assertEqual(
+                result.receipt,
+                f"{GUARD_CHECK_OK}\n{GUARD_FREEZE_93}\nMLV2_SD_PACKAGE_UNAVAILABLE\n",
+            )
+        # Two such starts stop the next one, card in or not.
+        third = self.boot()
+        self.assert_start(self.rig, third, installs=0, log=["MLV2_SD_STRIKE_STOP"])
+
     def test_two_starts_that_fail_their_retry_stop_the_third(self) -> None:
         for strikes in (b"1\n", b"2\n"):
             result = self.boot(guard_installs=(GUARD_FREEZE_93,))
