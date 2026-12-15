@@ -9,7 +9,8 @@ One run builds the joint package, checks that it unpacks within the camera's 1 M
 ``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
 (vfat ``/etc``) with ``7z``, and takes the trees through the camera test: ``backup-etc``, the backup
 receipt gate, an inert install, marker removal, starts without and with the card, the two-strike stop
-and its supervised reset, the strike clear, log rotation and uninstall. It then runs the WiFiSync
+and its supervised reset, the strike clear, log rotation, the repair of an empty and of a missing
+``/etc/ld.so.preload`` (each on its own copy of the trees) and uninstall. It then runs the WiFiSync
 adapter shim (``autostart_no_cfg``) and the Unicorn core test (auto-on). The installer runs through its
 public CLI with ``--transport debugger``; its command prefix is this module's ``fake-debugger``
 command, which serves the trees and runs the generated worker with ``sh``. The installed SD worker runs
@@ -46,6 +47,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -65,6 +67,10 @@ SETTING_IMAGE = "nflasha2.img"
 ETC_IMAGE = "nflasha10.img"
 # SMOD v2 header flags RELOC | AUTO_ON | SUBMENU (mlv2.h).
 WIFISYNC_AUTO_ON_FLAGS = 0x2C
+# Run from the repository root; a test replaces it with a deliberately broken installer.
+INSTALLER_COMMAND = (sys.executable, "-m", "tools.research.a6400_sd_boot_install")
+# The worker writes its receipt before it gives up the lock, so a run can return first.
+UNLOCK_SECS = 10.0
 DEBUGGER_EXE = installer.DEBUGGER_EXE
 DEBUGGER_LINE = installer.DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"
 CLEAR_SECS = 60
@@ -115,6 +121,10 @@ STAND_INS = (
         "/tmp_bt is in RAM is skipped"
     ),
     "BusyBox: the host's dash and coreutils, limited to applets the camera has",
+    (
+        "the damaged preload: a file emptied or removed on this PC while the fake debugger still answers; "
+        "a camera restarted with such a file does not start the debugger, and this repair cannot reach it"
+    ),
     "the card reader and guard: scripts; the built ARM reader and guard did not run",
     "im.elf, /proc, the card device and the clock: the harness's files and fake time",
     "WiFiSync in the Unicorn scenario: a stub mod; the adapter shim runs the real source on the host",
@@ -139,6 +149,11 @@ def sha256_file(path: Path) -> str:
 _CAMERA_PATH = re.compile(r"(?<![\w./-])/(tmp/jiritsu|tmp_bt|setting|etc)(?=[/\s]|$)")
 _NONCE = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
 _WORKER_STAT = re.compile(r"/proc/[0-9]+/stat")
+# The line an install prints, from which a person copies repair-preload's two values.
+_SAVED_PRELOAD = re.compile(
+    r"^original /etc/ld\.so\.preload saved as (.+) \(\d+ bytes, sha256 ([0-9a-f]{64})\)$",
+    re.MULTILINE,
+)
 _INFO = (
     "A6400_USB_DEBUG_V1\nprotocol=2\npid={pid}\nuid=0\neuid=0\ngid=0\n"
     "transport=usb_extcmd\ntransports=usb_extcmd,a6400_dbg\nfeature=0x23\n"
@@ -410,6 +425,13 @@ def tree_changes(before: dict[str, str], after: dict[str, str]) -> set[str]:
     return {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
 
 
+Trees = tuple[dict[str, str], dict[str, str]]
+
+
+def camera_trees(camera: Path) -> Trees:
+    return tree_hashes(camera / "setting"), tree_hashes(camera / "etc")
+
+
 @dataclass
 class Step:
     name: str
@@ -440,7 +462,9 @@ class Rehearsal:
         self.source: SourceState | None = None
         self.artifacts: dict[str, str] = {}
         self.preload: dict[str, bytes] = {}
-        self.before: tuple[dict[str, str], dict[str, str]] = ({}, {})
+        self.before: Trees = ({}, {})
+        # The path and SHA-256 of the saved original, as the install printed them.
+        self.saved_preload = ("", "")
         self.rig: harness.SdBootRig | None = None
         self.steps = [
             Step("source", "The checkout is one clean commit", self.check_source),
@@ -457,6 +481,11 @@ class Rehearsal:
             Step("strike-reset", "Supervised strike reset, then a start", self.reset),
             Step("strike-clear", "One strike clears to 0 exactly once", self.clear),
             Step("log-rotation", "The full boot log rotates", self.rotation),
+            Step(
+                "damaged-preload",
+                "An empty and a missing preload are repaired, then uninstalled",
+                self.damaged_preload,
+            ),
             Step("uninstall", "Uninstall removes only its own pieces", self.uninstall),
             Step("wifisync-shim", "WiFiSync refuses without its config", self.shim),
             Step("unicorn-auto-on", "The core switches WiFiSync on", self.unicorn),
@@ -496,29 +525,28 @@ class Rehearsal:
 
     # Calls into the pieces under rehearsal.
 
-    def prefix(self) -> list[str]:
-        return [sys.executable, "-m", MODULE, "fake-debugger", str(self.camera)]
+    def prefix(self, camera: Path) -> list[str]:
+        return [sys.executable, "-m", MODULE, "fake-debugger", str(camera)]
 
-    def calls(self) -> list[list[str]]:
-        log = self.camera / "debugger-calls.jsonl"
+    def calls(self, camera: Path) -> list[list[str]]:
+        log = camera / "debugger-calls.jsonl"
         if not log.exists():
             return []
         return [
             json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
         ]
 
-    def installer(self, *args: str) -> tuple[int, str]:
+    def installer(self, camera: Path, *args: str) -> tuple[int, str]:
+        """One installer run on ``camera``. After exit 0 its worker must have given up the lock."""
         proc = subprocess.run(
             [
-                sys.executable,
-                "-m",
-                "tools.research.a6400_sd_boot_install",
+                *INSTALLER_COMMAND,
                 *args,
                 *OWNER_FLAGS,
                 "--transport",
                 "debugger",
                 "--debugger-cmd",
-                shlex.join(self.prefix()),
+                shlex.join(self.prefix(camera)),
                 "--yes",
             ],
             cwd=PROJECT_ROOT,
@@ -527,12 +555,21 @@ class Rehearsal:
             timeout=600,
             check=False,
         )
+        if proc.returncode == 0:
+            self.expect_unlocked(camera, UNLOCK_SECS)
         return proc.returncode, proc.stdout + proc.stderr
+
+    def expect_unlocked(self, camera: Path, wait: float = 0) -> None:
+        """The installer's lock, the only thing kept in this ``/tmp_bt``, is gone within ``wait`` seconds."""
+        deadline = time.monotonic() + wait
+        while left := sorted(p.name for p in (camera / "tmp_bt").iterdir()):
+            expect(time.monotonic() < deadline, f"the installer left {left} in /tmp_bt")
+            time.sleep(0.05)
 
     def exec(self, command: str, answer: str) -> None:
         """A runbook exec, through the same fake prefix as the installer's."""
         proc = subprocess.run(
-            [*self.prefix(), "exec", command],
+            [*self.prefix(self.camera), "exec", command],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -709,12 +746,16 @@ class Rehearsal:
 
     def backup(self) -> list[str]:
         rc, text = self.installer(
-            "--mode", "backup-etc", "--output-dir", str(self.receipt.parent)
+            self.camera,
+            "--mode",
+            "backup-etc",
+            "--output-dir",
+            str(self.receipt.parent),
         )
         expect(
             rc == 0 and self.receipt.is_file(), f"backup-etc exited {rc}: {text[-600:]}"
         )
-        used = {call[0] for call in self.calls()}
+        used = {call[0] for call in self.calls(self.camera)}
         expect(
             used == {"info", "read"},
             f"backup-etc used {sorted(used)}, not only info and read",
@@ -730,29 +771,41 @@ class Rehearsal:
         ]
 
     def gate(self) -> list[str]:
-        calls = len(self.calls())
+        calls = len(self.calls(self.camera))
         rc, text = self.installer(
-            "--mode", "install", "--build", str(self.build_dir), "--inert"
+            self.camera,
+            "--mode",
+            "install",
+            "--build",
+            str(self.build_dir),
+            "--inert",
         )
         expect(
             rc == installer.RC_REFUSED and "--backup-receipt" in text,
             f"install without a receipt exited {rc}: {text[-600:]}",
         )
-        expect(len(self.calls()) == calls, "the refused install contacted the camera")
-        self.expect_trees(set(), set())
+        expect(
+            len(self.calls(self.camera)) == calls,
+            "the refused install contacted the camera",
+        )
+        self.expect_trees(self.camera, self.before, set(), set())
         return ["exit 2, no debugger call, trees unchanged"]
 
-    def expect_trees(self, setting: set[str], etc: set[str]) -> None:
-        """The trees differ from the state before the install in exactly these paths."""
-        for name, root, before, want in (
-            ("/setting", self.setting, self.before[0], setting),
-            ("/etc", self.etc, self.before[1], etc),
+    def expect_trees(
+        self, camera: Path, before: Trees, setting: set[str], etc: set[str]
+    ) -> None:
+        """``camera``'s trees differ from ``before`` in exactly these paths."""
+        now = camera_trees(camera)
+        for name, old, new, want in (
+            ("/setting", before[0], now[0], setting),
+            ("/etc", before[1], now[1], etc),
         ):
-            got = tree_changes(before, tree_hashes(root))
+            got = tree_changes(old, new)
             expect(got == want, f"{name} differs in {sorted(got)}, not {sorted(want)}")
 
     def install(self) -> list[str]:
         rc, text = self.installer(
+            self.camera,
             "--mode",
             "install",
             "--build",
@@ -767,8 +820,16 @@ class Rehearsal:
             rc == 0 and '"installed_inert"' in text,
             f"install exited {rc}: {text[-900:]}",
         )
+        saved = _SAVED_PRELOAD.findall(text)
+        expect(
+            len(saved) == 1,
+            f"the install printed {len(saved)} saved-original lines, not 1",
+        )
+        self.saved_preload = saved[0]
         companions = {installer.HOOK_NAME, installer.SCRIPT_NAME, installer.READER_NAME}
         self.expect_trees(
+            self.camera,
+            self.before,
             companions | {"disable_sd_boot"},
             {"ld.so.preload", "ld.so.preload.stock_bak"},
         )
@@ -909,22 +970,111 @@ class Rehearsal:
         )
         return [f"{len(full)} bytes rotated to {len(data)}, newest complete lines kept"]
 
-    def uninstall(self) -> list[str]:
+    def damaged_preload(self) -> list[str]:
+        """Each damage on its own copy of the armed, used camera; the main run's trees stay as they are."""
+        notes = []
+        for kind, why in (
+            ("empty", f"{installer.PRELOAD_PATH} does not hold "),
+            ("missing", f"{installer.PRELOAD_PATH} is missing"),
+        ):
+            camera = self.run_dir / f"camera-preload-{kind}"
+            shutil.copytree(self.camera, camera)
+            preload = camera / "etc/ld.so.preload"
+            if kind == "empty":
+                preload.write_bytes(b"")
+            else:
+                preload.unlink()
+            try:
+                self.repair_and_uninstall(camera, kind, why)
+            except StepFailed as exc:
+                raise StepFailed(f"{kind} preload: {exc}") from exc
+            notes.append(
+                f"{kind} preload: uninstall refused with exit 2 and changed nothing; repair-preload put "
+                "back the exact original bytes and changed nothing else; uninstall then succeeded"
+            )
+        return notes
+
+    def repair_and_uninstall(self, camera: Path, kind: str, why: str) -> None:
+        damaged = camera_trees(camera)
+        calls = len(self.calls(camera))
         rc, text = self.installer(
-            "--mode", "uninstall", "--output-dir", str(self.installer_out / "uninstall")
+            camera,
+            "--mode",
+            "uninstall",
+            "--output-dir",
+            str(self.installer_out / f"{kind}-refused"),
+        )
+        expect(
+            rc == installer.RC_REFUSED and why in text and "repair-preload" in text,
+            f"uninstall exited {rc}, not 2 with {why!r} and repair-preload: {text[-900:]}",
+        )
+        used = {call[0] for call in self.calls(camera)[calls:]}
+        expect(
+            used == {"info", "read"},
+            f"the refused uninstall used {sorted(used)}, not only info and read",
+        )
+        self.expect_unlocked(camera)
+        self.expect_trees(camera, damaged, set(), set())
+
+        copy, digest = self.saved_preload
+        rc, text = self.installer(
+            camera,
+            "--mode",
+            "repair-preload",
+            "--preload-copy",
+            copy,
+            "--preload-sha256",
+            digest,
+            "--output-dir",
+            str(self.installer_out / f"{kind}-repair"),
+        )
+        expect(
+            rc == 0 and '"preload_repaired"' in text,
+            f"repair-preload exited {rc}: {text[-900:]}",
+        )
+        preload = camera / "etc/ld.so.preload"
+        after = preload.read_bytes() if preload.is_file() else None
+        before = self.preload["before the install"]
+        expect(
+            after == before,
+            f"repair-preload left {after!r} in ld.so.preload, not {before!r}",
+        )
+        self.preload[f"after the repair of the {kind} preload"] = before
+        self.expect_trees(camera, damaged, set(), {"ld.so.preload"})
+        expect(
+            not hook_would_launch(camera), "the hook model launches after the repair"
+        )
+        self.uninstall_from(camera, f"{kind}-uninstall")
+
+    def uninstall_from(self, camera: Path, out_name: str) -> bytes:
+        """Uninstall, and check that only its own pieces went; returns the preload it left."""
+        rc, text = self.installer(
+            camera,
+            "--mode",
+            "uninstall",
+            "--output-dir",
+            str(self.installer_out / out_name),
         )
         expect(
             rc == 0 and '"uninstalled"' in text, f"uninstall exited {rc}: {text[-900:]}"
         )
-        after = (self.etc / "ld.so.preload").read_bytes()
-        self.preload["after the uninstall"] = after
+        after = (camera / "etc/ld.so.preload").read_bytes()
         before = self.preload["before the install"]
         expect(after == before, f"ld.so.preload holds {after!r}, not {before!r}")
         # Every other file, the debugger's two included, must hash as before the install.
         self.expect_trees(
-            {harness.STRIKES, harness.BOOT_LOG}, {"ld.so.preload.stock_bak"}
+            camera,
+            self.before,
+            {harness.STRIKES, harness.BOOT_LOG},
+            {"ld.so.preload.stock_bak"},
         )
-        expect(not hook_would_launch(self.camera), "the hook model still launches")
+        expect(not hook_would_launch(camera), "the hook model still launches")
+        return after
+
+    def uninstall(self) -> list[str]:
+        self.preload["after the uninstall"] = self.uninstall_from(
+            self.camera, "uninstall"
+        )
         return [
             "preload and debugger files byte-identical to before the install",
             "left in place: mlv2_sd_strikes, mlv2_sd_boot.log, ld.so.preload.stock_bak",

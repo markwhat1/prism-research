@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import struct
+import sys
 import tempfile
 import unittest
 from collections.abc import Callable
@@ -177,6 +178,14 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(
             (self.run_dir() / "camera/etc/ld.so.preload").read_bytes(), DEBUGGER_LINE
         )
+        # Both damaged preloads were repaired, and the result says so.
+        for kind in ("empty", "missing"):
+            self.assertIn(f"{kind} preload: uninstall refused with exit 2", text)
+            self.assertIn(
+                f"after the repair of the {kind} preload: `{DEBUGGER_LINE!r}`", text
+            )
+            repaired = self.run_dir() / f"camera-preload-{kind}/etc/ld.so.preload"
+            self.assertEqual(repaired.read_bytes(), DEBUGGER_LINE)
         # The images lacked the debugger's pieces, so the result says they were added.
         for name in ("a6400_usb_debugd.elf", "usb_debug_launcher.so", "ld.so.preload"):
             self.assertRegex(text, rf"added .*{name}")
@@ -218,6 +227,144 @@ class RehearsalTests(unittest.TestCase):
         self.parts.worker = self.parts.worker.replace("-gt 8192", "-gt 99999")
         rc, text = self.rehearse()
         self.assert_failed_at(rc, text, "log-rotation", "8192")
+
+    def rehearse_broken(self, patch: str) -> tuple[int, str]:
+        """Rehearse with an installer that runs ``patch`` on its own module ``m`` before ``main()``."""
+        code = (
+            "from tools.research import a6400_sd_boot_install as m\n"
+            f"{patch}\nraise SystemExit(m.main())\n"
+        )
+        with mock.patch.object(
+            rehearsal, "INSTALLER_COMMAND", (sys.executable, "-c", code)
+        ):
+            return self.rehearse()
+
+    def test_a_broken_refusal_or_repair_of_a_damaged_preload_fails(self) -> None:
+        refusal = (
+            "real = m.run_uninstall\n"
+            "def run(session, *, nonce, uploads):\n"
+            "    try:\n"
+            "        return real(session, nonce=nonce, uploads=uploads)\n"
+            "    except m.Refused as exc:\n"
+            "        {}\n"
+            "m.run_uninstall = run"
+        )
+        worker = (
+            "real = m.build_worker_script\n"
+            "def build(**kw):\n"
+            "    data = real(**kw)\n"
+            "    if kw['mode'] == 'repair-preload':\n"
+            "        data = data.replace(b'\\npublish_preload\\n', {})\n"
+            "    return data\n"
+            "m.build_worker_script = build"
+        )
+        for name, patch, why in (
+            (
+                "uninstall takes any preload",
+                "m.preload_debugger_problems = lambda data: []",
+                "empty preload: uninstall exited",
+            ),
+            (
+                "uninstall takes an empty preload for a missing one",
+                (
+                    "real = m.preload_debugger_problems\n"
+                    "m.preload_debugger_problems = lambda data: real(data or None)"
+                ),
+                "empty preload: uninstall exited 2, not 2 with",
+            ),
+            (
+                "uninstall takes a missing preload for an empty one",
+                (
+                    "real = m.preload_debugger_problems\n"
+                    "m.preload_debugger_problems = lambda data: real(data or b'')"
+                ),
+                "missing preload: uninstall exited 2, not 2 with",
+            ),
+            (
+                "the refusal names no way on",
+                refusal.format("raise m.Refused(str(exc).split('. Put')[0])"),
+                "empty preload: uninstall exited 2, not 2 with",
+            ),
+            (
+                "the refusal takes the lock",
+                refusal.format("session.exec(m.stage_command(nonce)); raise"),
+                "the refused uninstall used ['exec'",
+            ),
+            (
+                "repair reports success and does nothing",
+                "m.run_repair_preload = lambda *a, **kw: {'status': 'preload_repaired'}",
+                "empty preload: repair-preload left b",
+            ),
+            (
+                "repair adds one byte",
+                (
+                    "real = m.load_saved_preload\n"
+                    "m.load_saved_preload = lambda *a: real(*a) + b'\\n'"
+                ),
+                "empty preload: repair-preload left b",
+            ),
+            (
+                "repair also writes to /setting",
+                worker.format("b'\\npublish_preload\\n: >\"$SETTING_ROOT/extra\"\\n'"),
+                "empty preload: /setting differs in",
+            ),
+            (
+                "repair does nothing when the preload is missing",
+                (
+                    "real = m.run_repair_preload\n"
+                    "def run(session, **kw):\n"
+                    "    if session.read_or_none(m.PRELOAD_PATH, 'look') is None:\n"
+                    "        return {'status': 'preload_repaired'}\n"
+                    "    return real(session, **kw)\n"
+                    "m.run_repair_preload = run"
+                ),
+                "missing preload: repair-preload left None",
+            ),
+            (
+                "uninstall after the repair reports success and does nothing",
+                (
+                    "real = m.run_uninstall\n"
+                    "def run(session, **kw):\n"
+                    "    data = session.read_or_none(m.PRELOAD_PATH, 'look')\n"
+                    "    if m.preload_debugger_problems(data):\n"
+                    "        return real(session, **kw)\n"
+                    "    return {'status': 'uninstalled'}\n"
+                    "m.run_uninstall = run"
+                ),
+                "empty preload: /setting differs in",
+            ),
+            (
+                "the install prints another SHA-256",
+                (
+                    "real = m.stage_preload\n"
+                    "def stage(*a):\n"
+                    "    digest = m.sha256_bytes\n"
+                    "    m.sha256_bytes = lambda data: digest(data + b'x')\n"
+                    "    try:\n"
+                    "        return real(*a)\n"
+                    "    finally:\n"
+                    "        m.sha256_bytes = digest\n"
+                    "m.stage_preload = stage"
+                ),
+                "empty preload: repair-preload exited 2",
+            ),
+        ):
+            with self.subTest(installer=name):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                rc, text = self.rehearse_broken(patch)
+                self.assert_failed_at(rc, text, "damaged-preload", why)
+                self.assertRegex(text, r"\| uninstall +\| NOT RUN +\|")
+
+    def test_an_installer_that_keeps_its_lock_fails(self) -> None:
+        patch = (
+            "real = m.build_worker_script\n"
+            "m.build_worker_script = lambda **kw: real(**kw).replace("
+            "b'    [ -n \"$claimed\" ] && holds_lock || return 0\\n', b'    return 0\\n')"
+        )
+        with mock.patch.object(rehearsal, "UNLOCK_SECS", 1.0):
+            rc, text = self.rehearse_broken(patch)
+        self.assert_failed_at(rc, text, "inert-install", "a6400_sdboot.lock")
 
     def test_a_standalone_hook_is_refused_before_anything_runs(self) -> None:
         self.parts.hook = JOINT_HOOK + b"/usr/bin/im.elf\0"
