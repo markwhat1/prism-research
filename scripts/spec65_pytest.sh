@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Spec #65 check (markwhat1/a6400-wifi #65, fork only): check.toml's `quick`
+# pytest step, and the shared settings scripts/spec65_check_full.sh and
+# scripts/spec65_scripts.sh source.
+#
+# Usage: bash scripts/spec65_pytest.sh [--pytest-flag ...] [PATH | NODE_ID ...]
+#   check.py appends the test files it picked (`check merge` reruns failing node
+#   IDs the same way). Words starting with `-` go to pytest as they are, so give
+#   a flag's value in --name=value form.
+#
+# - Drops the script-style suites in SPEC65_SCRIPT_SUITES: they read argv at
+#   import or need a build directory, so pytest must never collect them.
+#   check.toml's [run] runs them through scripts/spec65_scripts.sh.
+# - Exits 0 when no pytest path is left.
+# - Deselects the known baseline failures in SPEC65_BASELINE_DESELECT, the one
+#   list both check wrappers read, and fails when pytest's deselected count is
+#   not the number of those IDs the given paths cover: an ID that no longer
+#   exists, or any other deselection, fails the step.
+# - Puts the ARM cross toolchain on PATH first: without it the ARM-built tests
+#   skip, and the baseline in check.toml was measured with it.
+
+SPEC65_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+# Both fail on Unicorn `Unhandled syscall 19` at 475d1fb33, outside spec #65.
+SPEC65_BASELINE_DESELECT=(
+    "tests/test_mlv2_excl_and_composable.py::TestCine422BitrateBoostAndDcv::test_cine422_and_bitrate_boost_composable_both_orders"
+    "tests/test_mlv2_excl_and_composable.py::TestCine422BitrateBoostAndDcv::test_cine422_dcv_own_mount_preserves_foreign_bind_mount"
+)
+
+SPEC65_SCRIPT_SUITES=(
+    tools/native_camera/mlv2/test_mlv2_guard_host.py
+    tools/native_camera/mlv2/test_mlv2_unicorn.py
+    mods/wifisync/test_wifisync_host.py
+)
+
+# CC: ~/.local/bin/cc on this machine is not a compiler.
+SPEC65_PY=(env CC=/usr/bin/gcc uv run --no-project --with pytest --with pyelftools
+    --with unicorn --with capstone --with pillow python)
+
+# The last pytest summary line spec65_pytest saw (`N passed, M skipped ... in Ts`).
+SPEC65_SUMMARY=""
+
+spec65_toolchain() {
+    command -v arm-linux-gnueabi-gcc >/dev/null && return 0
+    local env_sh=${SPEC65_ARMTC_ENV:-$HOME/Claude-Code/_scratch/a6400-office/armtc/env.sh}
+    if [[ ! -f $env_sh ]]; then
+        echo "spec65: no arm-linux-gnueabi-gcc on PATH and no $env_sh;" \
+            "set SPEC65_ARMTC_ENV to the ARM toolchain's env.sh" >&2
+        return 1
+    fi
+    # shellcheck source=/dev/null
+    . "$env_sh"
+}
+
+# How many baseline IDs the given paths cover: a path that is the ID, one of its
+# parent node IDs, its file, or a folder above it.
+spec65_covered() {
+    local id arg n=0
+    for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
+        for arg in "$@"; do
+            arg=${arg#./}
+            arg=${arg%/}
+            if [[ $arg == . || $id == "$arg" || $id == "$arg"::* || $id == "$arg"/* ]]; then
+                n=$((n + 1))
+                break
+            fi
+        done
+    done
+    echo "$n"
+}
+
+# Fails, naming it, when a baseline ID no longer collects.
+spec65_ids_exist() {
+    local out id missing=0
+    out=$(cd "$SPEC65_ROOT" && "${SPEC65_PY[@]}" -m pytest -q --collect-only -p no:cacheprovider \
+        "${SPEC65_BASELINE_DESELECT[@]}" 2>&1)
+    for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
+        if ! grep -qxF "$id" <<<"$out"; then
+            echo "spec65: FAIL: baseline ID no longer exists: $id"
+            missing=1
+        fi
+    done
+    return "$missing"
+}
+
+spec65_pytest() {
+    local flags=() paths=() arg file suite script id
+    for arg in "$@"; do
+        if [[ $arg == -* ]]; then
+            flags+=("$arg")
+            continue
+        fi
+        file=${arg%%::*}
+        file=${file#./}
+        script=0
+        for suite in "${SPEC65_SCRIPT_SUITES[@]}"; do
+            [[ $file == "$suite" ]] && script=1
+        done
+        if ((script)); then
+            echo "spec65 pytest: dropped $arg (script-style suite; check.toml [run] runs it)"
+        else
+            paths+=("$arg")
+        fi
+    done
+    if ((${#paths[@]} == 0)); then
+        echo "spec65 pytest: no pytest files left; nothing to run"
+        return 0
+    fi
+    spec65_toolchain || return 1
+    local deselect=() want got out rc
+    for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
+        deselect+=(--deselect "$id")
+    done
+    want=$(spec65_covered "${paths[@]}")
+    {
+        out=$(
+            set -o pipefail
+            cd "$SPEC65_ROOT" &&
+                "${SPEC65_PY[@]}" -m pytest -q -p no:cacheprovider "${deselect[@]}" "${flags[@]}" \
+                    "${paths[@]}" 2>&1 | tee /dev/fd/3
+        )
+        rc=$?
+    } 3>&1
+    SPEC65_SUMMARY=$(grep -E '\bin [0-9.]+s\b' <<<"$out" | tail -n 1)
+    got=$(grep -oE '[0-9]+ deselected' <<<"$SPEC65_SUMMARY" | grep -oE '[0-9]+')
+    got=${got:-0}
+    if ((got != want)); then
+        echo "spec65 pytest: FAIL: pytest deselected $got, expected $want (the baseline IDs" \
+            "these paths cover): an ID in SPEC65_BASELINE_DESELECT no longer exists, or" \
+            "something else deselected a test"
+        ((rc)) || rc=1
+    fi
+    return "$rc"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    spec65_pytest "$@"
+    exit
+fi

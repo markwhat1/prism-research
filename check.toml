@@ -1,0 +1,55 @@
+# Read by /core:check (check.py) on the markwhat1/prism-research fork for spec
+# #65 (tracked in markwhat1/a6400-wifi). Upstream has no check.toml; this file
+# and scripts/spec65_*.sh are fork-only.
+#
+# Baseline: PENDING (ticket #66 records the measured full run here).
+#
+# Workers run `check.py quick --base spec/65-autostart`; the coordinator runs
+# `check.py full`, which is spec65_check_full.sh (structural checks and pytest
+# over tests/) and then each [run] suite once.
+base = "main"
+# The picked test files, minus the script-style suites, with the two baseline
+# failures deselected by exact node ID (SPEC65_BASELINE_DESELECT in the script).
+quick = "bash scripts/spec65_pytest.sh"
+full = "bash scripts/spec65_check_full.sh"
+# Plain `uv tool run pyright` loads the workspace's pyrightconfig.json above
+# this checkout, which excludes it, and analyzes nothing; the fork's
+# pyproject.toml (no [tool.pyright]) gives pyright's defaults.
+pyright = "uv tool run pyright -p pyproject.toml"
+ruff = "uv tool run ruff check"
+# Upstream code is not ruff-formatted (no [tool.ruff]), and check.py's format
+# step is a plain pass/fail on every touched file, so any edit to an upstream
+# .py file would fail it. This prints the files and passes; `ruff` above still
+# fails on new lint findings.
+ruff_format = "echo ruff format not run on this fork, upstream is not ruff-formatted:"
+
+# check.py resolves each target with Path.glob, so a listed test file that does
+# not exist yet is picked up once it lands. A [map] entry turns check.py's
+# test_<module>.py rule off for the files it covers.
+[map]
+"tools/native_camera/mlv2/*" = [
+    "tests/test_mlv2_sd_boot_ilce6400.py",
+    "tests/test_mlv2_sd_boot_strikes.py",
+]
+"tools/research/a6400_sd_boot_install.py" = [
+    "tests/test_mlv2_sd_boot_ilce6400.py",
+    "tests/test_a6400_sd_boot_install_debugger.py",
+]
+"tools/research/package_mlv2_sd.py" = ["tests/test_mlv2_sd_boot_ilce6400.py"]
+"tools/research/a6400_sd_boot_rehearsal.py" = ["tests/test_a6400_sd_boot_rehearsal.py"]
+# The SD worker host harness the strike tests and the rehearsal share.
+"tests/mlv2_sd_boot_harness.py" = [
+    "tests/test_mlv2_sd_boot_strikes.py",
+    "tests/test_a6400_sd_boot_rehearsal.py",
+]
+# The nine modules of the survey's wifisync set (237 run, 18 skipped at
+# 475d1fb33) plus the three reference-client modules (8 tests, about 7 s).
+"mods/wifisync/*" = ["tests/test_wifisync_*.py"]
+
+# The script-style suites, through scripts/spec65_scripts.sh. build_wsl.sh also
+# runs package_mlv2_sd.py and pack_mod_v2.py, so they trigger the build too.
+[run]
+"tools/native_camera/mlv2/*" = "bash scripts/spec65_scripts.sh mlv2"
+"tools/research/package_mlv2_sd.py" = "bash scripts/spec65_scripts.sh mlv2"
+"tools/research/pack_mod_v2.py" = "bash scripts/spec65_scripts.sh mlv2"
+"mods/wifisync/*" = "bash scripts/spec65_scripts.sh wifisync-host"
