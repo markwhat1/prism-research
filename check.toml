@@ -41,6 +41,7 @@ max_skips = 1665
 # test_<module>.py rule off for the files it covers.
 [map]
 "tools/native_camera/mlv2/*" = [
+    "tests/test_mlv2_sd_boot_hook.py",
     "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_mlv2_sd_boot_strikes.py",
 ]
