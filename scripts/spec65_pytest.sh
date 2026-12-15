@@ -186,21 +186,24 @@ spec65_pytest() {
     fi
     spec65_toolchain || return 1
     spec65_host_cc || return 1
-    local deselect=() want got out rc
+    local deselect=() want got log rc
     for id in "${SPEC65_BASELINE_DESELECT[@]}"; do
         deselect+=(--deselect "$id")
     done
     want=$(spec65_covered "${paths[@]}")
-    {
-        out=$(
-            set -o pipefail
-            cd "$SPEC65_ROOT" &&
-                "${SPEC65_PY[@]}" -m pytest -q -p no:cacheprovider "${deselect[@]}" "${flags[@]}" \
-                    "${paths[@]}" 2>&1 | tee /dev/fd/3
-        )
-        rc=$?
-    } 3>&1
-    SPEC65_SUMMARY=$(grep -E '\bin [0-9.]+s\b' <<<"$out" | tail -n 1)
+    # tee writes our own stdout as it is (never reopened through /dev/fd, which
+    # truncates a log file the caller redirected to) and keeps a copy to read.
+    mkdir -p "$SPEC65_ROOT/artifacts/spec65-check" || return 1
+    log=$(mktemp "$SPEC65_ROOT/artifacts/spec65-check/pytest-XXXXXX.log") || return 1
+    (
+        set -o pipefail
+        cd "$SPEC65_ROOT" &&
+            "${SPEC65_PY[@]}" -m pytest -q -p no:cacheprovider "${deselect[@]}" "${flags[@]}" \
+                "${paths[@]}" 2>&1 | tee "$log"
+    )
+    rc=$?
+    SPEC65_SUMMARY=$(grep -E '\bin [0-9.]+s\b' "$log" | tail -n 1)
+    rm -f "$log"
     got=$(grep -oE '[0-9]+ deselected' <<<"$SPEC65_SUMMARY" | grep -oE '[0-9]+')
     got=${got:-0}
     if ((got != want)); then
