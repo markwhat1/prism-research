@@ -3,7 +3,7 @@
 The gate before the supervised camera test (spec #65 in markwhat1/a6400-wifi, decision 8). From the
 repository root, on a clean commit:
 
-    python -m tools.research.a6400_sd_boot_rehearsal [--images DIR] [--out DIR]
+    python -m tools.research.a6400_sd_boot_rehearsal [--images DIR] [--debugger-root DIR] [--out DIR]
 
 One run builds the joint package, checks that it unpacks within the camera's 1 MiB ``/tmp_bt``, extracts
 ``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
@@ -11,7 +11,8 @@ One run builds the joint package, checks that it unpacks within the camera's 1 M
 receipt gate, three installs whose worker is killed or comes late (each on its own copy of the trees), an
 inert install, marker removal, starts without and with the card, the two-strike stop
 and its supervised reset, the strike clear, log rotation, the repair of an empty, a missing and a nearly
-right ``/etc/ld.so.preload`` (each on its own copy of the trees) and uninstall. It then runs the WiFiSync
+right ``/etc/ld.so.preload`` (each on its own copy of the trees), an install and an uninstall while the USB
+debugger could not start again (also on a copy) and uninstall. It then runs the WiFiSync
 adapter shim (``autostart_no_cfg``) and the Unicorn core test (auto-on). The installer runs through its
 public CLI with ``--transport debugger``; its command prefix is this module's ``fake-debugger``
 command, which serves the trees and runs the generated worker with ``sh``. The installed SD worker runs
@@ -25,7 +26,8 @@ run. A PASS names the commit and the hashes of the only artifacts it covers. Exi
 Inputs and setup: ``7z``, ``gcc``, ``uv``, the ARM cross toolchain that ``scripts/spec65_pytest.sh``
 finds (``SPEC65_ARMTC_ENV``), the camera's ``libc-2.11.2.so`` with its ``ld-linux.so.3`` (the same
 script's ``SPEC65_COMPACT_LIBC`` names the default path and is the override; without them the build step
-fails), and the two flash images.
+fails), the two flash images, and the USB debugger's two pinned files under ``--debugger-root``
+(``tools/setup_usb_debugger.py`` downloads them into a checkout).
 
 Python because it is orchestration around the Python installer and the Python worker harness
 (``tools/AGENTS.md``).
@@ -38,6 +40,7 @@ import contextlib
 import datetime as dt
 import errno
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -63,6 +66,8 @@ from tools.research import package_mlv2_sd as packager
 
 MODULE = "tools.research.a6400_sd_boot_rehearsal"
 DEFAULT_IMAGES = Path("/mnt/c/a6400/flash-image/in")
+# The checkout whose devcrashday_a6400/ holds the debugger files that are on the camera.
+DEFAULT_DEBUGGER_ROOT = Path("/mnt/c/a6400/prism-research")
 DEFAULT_OUT = Path.home() / "Claude-Code/_scratch/a6400-office/spec31/rehearsal"
 SETTING_IMAGE = "nflasha2.img"
 ETC_IMAGE = "nflasha10.img"
@@ -178,7 +183,12 @@ STAND_INS = (
         "not while the marker exists, rests on the path strings in that library and on a Python model of "
         "sd_boot_hook.c"
     ),
-    "the USB debugger: this module's fake-debugger command, with the daemon's five-second limit",
+    (
+        "the USB debugger: this module's fake-debugger command, with the daemon's five-second limit. Its two real "
+        "files lie in /setting and the installer checks their SHA-256, but neither ran here. That check, the "
+        "daemon's mode bit (set on this PC) and two absent files are all that the readiness check shows: no "
+        "start of the debugger after a restart was seen"
+    ),
     "/version.txt and the debugger's info text: the values the installer expects",
     "the /etc partition that backup-etc reads: 12,582,912 synthetic bytes",
     (
@@ -331,10 +341,13 @@ def kill_exec_processes(camera: Path) -> None:
 
 
 def stage_pattern(nonce: str) -> str:
-    """The stage execs that run ``nonce`` can send: any file size, and no run file yet or any SHA-1 of one."""
+    """The stage execs that run ``nonce`` can send: any file size, no run file yet or any SHA-1 of one, and with
+    the debugger check or, for an uninstall, without it."""
     forms = []
-    for run_before in (None, b""):
-        form = re.escape(installer.stage_command(nonce, run_before, 1))
+    for run_before, check in itertools.product((None, b""), (True, False)):
+        form = re.escape(
+            installer.stage_command(nonce, run_before, 1, check_debugger=check)
+        )
         form = form.replace(re.escape("count=1 "), re.escape("count=") + "[0-9]+\\ ")
         forms.append(form.replace(installer.sha1_bytes(b""), "[0-9a-f]{40}"))
     return "|".join(forms)
@@ -506,14 +519,17 @@ class Parts(Protocol):
 
     def extract(self, setting: Path, etc: Path) -> list[str]: ...
 
+    def debugger(self) -> dict[str, bytes]: ...
+
     def shim(self, work: Path) -> tuple[int, list[str]]: ...
 
     def unicorn(self, build: Path, work: Path) -> tuple[int, list[str]]: ...
 
 
 class RealParts:
-    def __init__(self, images: Path) -> None:
+    def __init__(self, images: Path, debugger_root: Path) -> None:
         self.images = images
+        self.debugger_root = debugger_root
 
     def _git(self, *args: str) -> str:
         return subprocess.run(
@@ -577,6 +593,21 @@ class RealParts:
             )
             notes.append(f"{name} sha256 {sha256_file(image)}")
         return notes
+
+    def debugger(self) -> dict[str, bytes]:
+        """The debugger's two files as the camera has them, by camera path."""
+        out = {}
+        for remote, name in (
+            (installer.DEBUGGER_PRELOAD_ENTRY, installer.DEFAULT_PAYLOAD_LAUNCHER),
+            (installer.DEBUGGER_EXE, installer.DEFAULT_PAYLOAD_DAEMON),
+        ):
+            path = self.debugger_root / name
+            expect(
+                path.is_file() and sha256_file(path) == installer.DEBUGGER_PINS[remote],
+                f"{path} is not the pinned debugger file; name a checkout that has it with --debugger-root",
+            )
+            out[remote] = path.read_bytes()
+        return out
 
     def shim(self, work: Path) -> tuple[int, list[str]]:
         from tests.test_wifisync_adapter_shim import build_and_run
@@ -744,6 +775,11 @@ class Rehearsal:
                 "damaged-preload",
                 "Uninstall refuses a damaged preload until it is repaired",
                 self.damaged_preload,
+            ),
+            Step(
+                "debugger-not-ready",
+                "No exit 0 while the USB debugger could not start again",
+                self.not_ready,
             ),
             Step("uninstall", "Uninstall removes only its own pieces", self.uninstall),
             Step("wifisync-shim", "WiFiSync refuses without its config", self.shim),
@@ -992,13 +1028,12 @@ class Rehearsal:
             (self.etc / "toprc", "/etc"),
         ):
             expect(path.is_file(), f"the extracted {why} has no {path.name}")
-        for name in ("a6400_usb_debugd.elf", "usb_debug_launcher.so"):
-            path = self.setting / name
+        for remote, content in self.parts.debugger().items():
+            path = self.camera / remote.lstrip("/")
             if not path.exists():
-                path.write_bytes(
-                    b"\x7fELF rehearsal stand-in for " + name.encode("ascii")
-                )
-                notes.append(f"added a stand-in /setting/{name}: the image has none")
+                path.write_bytes(content)
+                notes.append(f"added the pinned {remote}: the image has none")
+            path.chmod(0o755)  # the images carry no mode; the camera runs the daemon
         preload = self.etc / "ld.so.preload"
         data = preload.read_bytes() if preload.exists() else b""
         if DEBUGGER_LINE.strip() not in data.split(b"\n"):
@@ -1557,6 +1592,39 @@ class Rehearsal:
         )
         self.uninstall_from(camera, f"{kind}-uninstall", BOOT_FILES, {STOCK_BAK})
 
+    def not_ready(self) -> list[str]:
+        """One cause, the launcher's own off switch, on a copy of the armed, used camera."""
+        camera = self.run_dir / "camera-not-ready"
+        shutil.copytree(self.camera, camera)
+        stop = camera / installer.DEBUGGER_STOPS[0].lstrip("/")
+        stop.touch()
+        before = everything(camera)
+        rc, text = self.installer(camera, *self.install_args("not-ready-install"))
+        expect(
+            rc == installer.RC_REFUSED and installer.NOT_READY in text,
+            f"install exited {rc}, not 2 with {installer.NOT_READY!r}: {text[-900:]}",
+        )
+        self.expect_same(camera, before, "the refused install")
+        out = str(self.installer_out / "not-ready-uninstall")
+        rc, text = self.installer(camera, "--mode", "uninstall", "--output-dir", out)
+        expect(
+            rc == installer.RC_UNKNOWN
+            and installer.NOT_READY in text
+            and '"uninstalled"' not in text,
+            f"uninstall exited {rc}, not 4 with {installer.NOT_READY!r}: {text[-900:]}",
+        )
+        line = self.run_line(camera)
+        expect(line.startswith("used "), f"the run file holds {line!r}, not used")
+        stop.unlink()
+        self.uninstall_from(camera, "ready-uninstall", BOOT_FILES, {STOCK_BAK})
+        return [
+            (
+                f"with {installer.DEBUGGER_STOPS[0]} there: install exited 2 and changed nothing; uninstall took "
+                "the hook out, exited 4 and left its run unclosed; with the file gone uninstall exited 0"
+            ),
+            "the other causes are in the installer's own tests, not here",
+        ]
+
     def uninstall_from(
         self, camera: Path, out_name: str, setting: set[str], etc: set[str]
     ) -> bytes:
@@ -1748,6 +1816,12 @@ def main(
         "--images", type=Path, default=DEFAULT_IMAGES, help="flash image folder"
     )
     parser.add_argument(
+        "--debugger-root",
+        type=Path,
+        default=DEFAULT_DEBUGGER_ROOT,
+        help="checkout whose devcrashday_a6400/ holds the debugger's two pinned files",
+    )
+    parser.add_argument(
         "--out", type=Path, default=DEFAULT_OUT, help="results and run folders"
     )
     args = parser.parse_args(argv)
@@ -1760,7 +1834,7 @@ def main(
     out.mkdir(parents=True, exist_ok=True)
     run = Rehearsal(
         out / f"{started:%Y%m%d-%H%M%S}",
-        parts if parts is not None else RealParts(args.images),
+        parts if parts is not None else RealParts(args.images, args.debugger_root),
     )
     result = out / f"result-{started:%Y-%m-%d}.md"
     retire_results(out, run.run_dir.name)

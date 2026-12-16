@@ -1,11 +1,13 @@
 """Strict ELF identity allowing only same-layout build-id/comment payload changes."""
 import hashlib
 import io
-from elftools.elf.elffile import ELFFile
 
 
 def normalize_elf_metadata(data):
     """Validate ELF32 LE ARM layout and zero ``.note.gnu.build-id`` / ``.comment``."""
+    # Imported here: a tool that only reads the debugger's pins runs on a Python without pyelftools.
+    from elftools.elf.elffile import ELFFile
+
     elf = ELFFile(io.BytesIO(data))
     if elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_ARM':
         return {'valid': False, 'reason': 'not ELF32 little-endian ARM'}

@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 from unittest import mock
 
+from project_paths import PROJECT_ROOT
+from src.a6400.targets import usb_debugger_compat
 from tests.test_mlv2_sd_boot_ilce6400 import _make_fw200_sd_build
 from tools.research import a6400_sd_boot_install as inst6400
 from tools.research import a6400_sd_boot_rehearsal as rehearsal
@@ -42,6 +44,11 @@ DEBUGGER = [
     "fake-debugger --transport extcmd",
 ]
 LAUNCHER_LINE = b"/setting/usb_debug_launcher.so"
+# Stand-ins for the debugger's two pinned files; the tests pin these bytes instead.
+DEBUGGER_FILES = {
+    inst6400.DEBUGGER_PRELOAD_ENTRY: b"\x7fELFLAUNCHER",
+    inst6400.DEBUGGER_EXE: b"\x7fELFDEBUGD",
+}
 OUR_LINE = inst6400.PRELOAD_ENTRY.encode("ascii")
 ETC_DEVICE = "/dev/nflasha10"
 # A synthetic /etc partition of the real size (12,582,912 bytes), not a captured image.
@@ -134,8 +141,9 @@ def make_camera_tree(root: Path, preload: bytes | None = LAUNCHER_LINE + b"\n") 
         "tmpfs /tmp_bt tmpfs rw,relatime 0 0\n", encoding="ascii"
     )
     (root / "setting" / "Backup.bin").write_bytes(b"BACKUP")
-    (root / "setting" / "a6400_usb_debugd.elf").write_bytes(b"\x7fELFDEBUGD")
-    (root / "setting" / "usb_debug_launcher.so").write_bytes(b"\x7fELFLAUNCHER")
+    for remote, data in DEBUGGER_FILES.items():
+        (root / remote.lstrip("/")).write_bytes(data)
+        (root / remote.lstrip("/")).chmod(0o755)
     (root / "etc" / "toprc").write_bytes(b"TOPRC")
     (root / "version.txt").write_text(
         inst6400.FW200_SYSTEM_VERSION + "\n", encoding="ascii"
@@ -172,12 +180,8 @@ class FakeCamera:
         self.read_faults: dict[str, Exception] = {}
         self.on_launch = self.run_worker
         self.path = SYSTEM_BIN_PATH
-        # Set to keep the loader warning the same after the preload was repaired.
-        self.warnings: bytes | None = None
 
     def loader_warnings(self) -> bytes:
-        if self.warnings is not None:
-            return self.warnings
         return rehearsal.loader_warnings(self.root)
 
     def reply(self, status: int, output: bytes) -> inst6400.ExecResult:
@@ -212,6 +216,7 @@ class FakeCamera:
         local = (
             command.replace("b=/bin/busybox ;", "b= ;")
             .replace("/tmp_bt/", f"{self.root}/tmp_bt/")
+            .replace("/setting/", f"{self.root}/setting/")
             .replace("/proc/mounts", f"{self.root}/mounts")
         )
         warnings = self.loader_warnings()
@@ -276,6 +281,8 @@ class DebuggerTestCase(unittest.TestCase):
         self.project = self.tmp / "project"
         (self.project / "artifacts").mkdir(parents=True)
         self.enterContext(mock.patch.object(inst6400, "PROJECT_ROOT", self.project))
+        pins = {path: inst6400.sha256_bytes(d) for path, d in DEBUGGER_FILES.items()}
+        self.enterContext(mock.patch.dict(inst6400.DEBUGGER_PINS, pins))
         self.build = self.tmp / "build"
         _make_fw200_sd_build(self.build, joint=True)
         self.camera = FakeCamera(self.tmp / "camera")
@@ -651,6 +658,7 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         (self.camera.root / "etc/ld.so.preload").write_bytes(
             LAUNCHER_LINE + b"\n\n" + OUR_LINE + b"\n"
         )
+        self.camera.cam(inst6400.PRELOAD_ENTRY).write_bytes(b"installed")
         rc, _, err = self.run_main(self.install_argv(receipt, "--inert", "--yes"))
         self.assertEqual(rc, 0, err)
         self.assertEqual(
@@ -955,6 +963,7 @@ class InstallOverDebuggerTests(DebuggerTestCase):
         receipt = self.take_backup()
         preload = self.camera.root / "etc/ld.so.preload"
         changed = LAUNCHER_LINE + b"\n/setting/someone_else.so\n"
+        self.camera.cam(inst6400.PRELOAD_ENTRY).write_bytes(b"installed")
 
         def change_first(worker: str, nonce: str) -> None:
             preload.write_bytes(changed)
@@ -1161,6 +1170,28 @@ class RepairTestCase(DebuggerTestCase):
         if content is not None:
             self.preload.write_bytes(content)
 
+    def record(self) -> dict[str, Any]:
+        """The newest run's record."""
+        paths = self.project.glob("artifacts/a6400-sd-boot-debugger/*/run-receipt.json")
+        newest = max(paths, key=lambda path: path.stat().st_mtime_ns)
+        return cast("dict[str, Any]", json.loads(newest.read_text(encoding="utf-8")))
+
+    @contextlib.contextmanager
+    def reply_changed(
+        self, step: str, change: Callable[[inst6400.ExecResult, str], object]
+    ) -> Any:
+        """Pass the reply of one step, and its nonce, through ``change``."""
+        real = self.camera.exec
+        pattern = {"stage": STAGE_RE, "launch": LAUNCH_RE, "close": CLOSE_RE}[step]
+
+        def changed(command: str) -> object:
+            answer = real(command)
+            found = pattern.fullmatch(command)
+            return change(answer, found["nonce"]) if found else answer
+
+        with mock.patch.object(self.camera, "exec", changed):
+            yield
+
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
 class RepairPreloadTests(RepairTestCase):
@@ -1283,38 +1314,14 @@ class LoaderWarningTests(RepairTestCase):
         "a long name": (b"/" + b"x" * 3800, 1),
     }
 
-    def record(self) -> dict[str, Any]:
-        """The newest run's record."""
-        paths = self.project.glob("artifacts/a6400-sd-boot-debugger/*/run-receipt.json")
-        newest = max(paths, key=lambda path: path.stat().st_mtime_ns)
-        return cast("dict[str, Any]", json.loads(newest.read_text(encoding="utf-8")))
-
     def damage(self, name: str) -> list[str]:
-        """Damage the preload; the warnings now come before every answer of the run, the closing one too."""
+        """Damage the preload; the warnings come before every answer until the worker has repaired it."""
         data, count = self.DAMAGED[name]
         self.set_preload(data)
-        self.camera.warnings = None
-        self.camera.warnings = self.camera.loader_warnings()
-        lines = self.camera.warnings.decode("utf-8", "replace").split("\n")[:-1]
-        self.assertEqual(len(lines), count)
+        lines = self.camera.loader_warnings().decode("utf-8", "replace").split("\n")
+        self.assertEqual(len(lines) - 1, count)
         self.camera.calls.clear()
-        return lines
-
-    @contextlib.contextmanager
-    def reply_changed(
-        self, step: str, change: Callable[[inst6400.ExecResult, str], object]
-    ) -> Any:
-        """Pass the reply of one step, and its nonce, through ``change``."""
-        real = self.camera.exec
-        pattern = {"stage": STAGE_RE, "launch": LAUNCH_RE, "close": CLOSE_RE}[step]
-
-        def changed(command: str) -> object:
-            answer = real(command)
-            found = pattern.fullmatch(command)
-            return change(answer, found["nonce"]) if found else answer
-
-        with mock.patch.object(self.camera, "exec", changed):
-            yield
+        return lines[:-1]
 
     def test_the_repair_runs_through_the_warnings_and_records_them(self) -> None:
         for name in self.DAMAGED:
@@ -1324,7 +1331,30 @@ class LoaderWarningTests(RepairTestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(self.preload.read_bytes(), self.ORIGINAL)
                 self.assertEqual(len(self.camera.ops("push")), 3)
-                self.assertEqual(self.record()["loader_warnings"], lines * 3)
+                # The stage's and the launch's; the closing exec starts over the repaired preload.
+                self.assertEqual(self.record()["loader_warnings"], lines * 2)
+                shown = [f"camera loader: {line!r}" for line in lines * 2]
+                self.assertEqual(
+                    [x for x in err.split("\n") if x.startswith("camera loader")], shown
+                )
+
+    def test_an_install_over_a_library_that_does_not_load_is_refused(self) -> None:
+        receipt = self.take_backup()
+        self.set_preload(LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n")  # and no hook file
+        before = setting_files(self.camera.root)
+        rc, _, err = self.run_main(self.install_argv(receipt, "--inert", "--yes"))
+        self.assertEqual(rc, inst6400.RC_REFUSED, err)
+        self.assertIn("run --mode uninstall first", err)
+        self.assertIn("No worker was launched", err)
+        self.assertEqual(self.camera.ops("push"), [])
+        self.assertEqual(len(self.camera.ops("exec")), 1)
+        self.assertEqual(setting_files(self.camera.root), before)
+        # The uninstall it names runs through the same warning, and the install then works.
+        rc, _, err = self.run_main(["--mode", "uninstall", *OWNER, *DEBUGGER, "--yes"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.record()["loader_warnings"]), 2)
+        rc, _, err = self.run_main(self.install_argv(receipt, "--inert", "--yes"))
+        self.assertEqual(rc, 0, err)
 
     def test_any_other_reply_behind_warnings_is_refused(self) -> None:
         def result(
@@ -1409,7 +1439,7 @@ class LoaderWarningTests(RepairTestCase):
             subprocess.run(["flock", "-n", "0"], stdin=handle, check=True)
             yield
 
-    def test_a_held_lock_at_the_close_behind_warnings_is_tried_again(self) -> None:
+    def test_a_held_lock_at_the_close_is_tried_again(self) -> None:
         self.damage("two broken lines")
         tries: list[str] = []
 
@@ -1417,11 +1447,9 @@ class LoaderWarningTests(RepairTestCase):
             tries.append(nonce)
             if len(tries) > 1:
                 return answer
-            assert self.camera.warnings is not None
-            text = self.camera.warnings.decode() + "__A6400_SDBOOT_LOCKED__\n"
             # The run is closed by now on this fake; put it back, as a refused exec would have left it.
             self.camera.cam(RUN).write_text(f"used {nonce}\n", encoding="ascii")
-            return inst6400.ExecResult(1, text)
+            return inst6400.ExecResult(1, "__A6400_SDBOOT_LOCKED__\n")
 
         with self.reply_changed("close", held_once):
             rc, _, err = self.repair()
@@ -1457,6 +1485,152 @@ class LoaderWarningTests(RepairTestCase):
                 self.assertEqual(
                     transport.exec("cut"), inst6400.ExecResult(0, want, True)
                 )
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class DebuggerReadyTests(RepairTestCase):
+    """Exit 0 is leave to restart the camera, so no mode gives it while the debugger could not start again."""
+
+    MODES = ("install", "repair-preload", "uninstall")
+    CAUSES = (
+        "no launcher",
+        "another launcher",
+        "no daemon",
+        "another daemon",
+        "a daemon that is not executable",
+        "/setting/disable_usb_debug",
+        "/setting/run_once.sh",
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.receipt = self.take_backup()
+
+    def break_debugger(self, cause: str) -> None:
+        launcher, daemon = map(self.camera.cam, DEBUGGER_FILES)
+        path = launcher if "launcher" in cause else daemon
+        if cause.startswith("/"):
+            self.camera.cam(cause).touch()
+        elif cause.startswith("no "):
+            path.unlink()
+        elif cause.startswith("another"):
+            path.write_bytes(path.read_bytes() + b"\0")
+        else:
+            path.chmod(0o644)
+
+    def fresh_camera(self, mode: str) -> None:
+        """A camera that ``mode`` has work on: nothing installed, a damaged preload, or the hook installed."""
+        shutil.rmtree(self.camera.root)
+        make_camera_tree(self.camera.root)
+        self.camera.calls.clear()
+        self.camera.on_launch = self.camera.run_worker
+        if mode == "repair-preload":
+            self.set_preload(b"")
+        if mode == "uninstall":
+            self.set_preload(LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n")
+            for remote in inst6400.COMPANION_DESTS.values():
+                self.camera.cam(remote).write_bytes(b"installed")
+
+    def run_mode(self, mode: str) -> tuple[int, str, str]:
+        if mode == "repair-preload":
+            return self.repair()
+        if mode == "install":
+            return self.run_main(self.install_argv(self.receipt, "--yes"))
+        return self.run_main(["--mode", mode, *OWNER, *DEBUGGER, "--yes"])
+
+    def files(self) -> dict[str, bytes]:
+        root = self.camera.root
+        folders = [root / name for name in ("setting", "etc", "tmp_bt")]
+        paths = [p for folder in folders for p in folder.rglob("*") if p.is_file()]
+        return {str(path.relative_to(root)): path.read_bytes() for path in paths}
+
+    def assert_ended_not_ready(self, rc: int, out: str, err: str) -> None:
+        self.assertEqual(rc, inst6400.RC_UNKNOWN, err)
+        self.assertIn(
+            "the USB debugger may not start again after a restart; leave the camera on",
+            err,
+        )
+        self.assertNotIn('"status"', out)
+        self.assertEqual(self.record()["outcome"], "unknown")
+
+    def test_every_mode_exits_0_while_the_debugger_is_ready(self) -> None:
+        for mode in self.MODES:
+            with self.subTest(mode):
+                self.fresh_camera(mode)
+                rc, _, err = self.run_mode(mode)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("camera loader", err)
+
+    def test_not_ready_at_the_stage_refuses_before_anything_is_made(self) -> None:
+        for mode, cause in itertools.product(
+            ("install", "repair-preload"), self.CAUSES
+        ):
+            with self.subTest(mode=mode, cause=cause):
+                self.fresh_camera(mode)
+                self.break_debugger(cause)
+                before = self.files()
+                rc, _, err = self.run_mode(mode)
+                self.assertEqual(rc, inst6400.RC_REFUSED, err)
+                for said in (
+                    inst6400.NOT_READY,
+                    inst6400.READY_RULE,
+                    "nothing was changed on the camera",
+                ):
+                    self.assertIn(said, err)
+                self.assertEqual(len(self.camera.ops("exec")), 1)
+                self.assertEqual(self.camera.ops("push"), [])
+                # The stage took the lock, whose empty file is in RAM, and made nothing else.
+                lock = inst6400.LOCK_PATH.lstrip("/")
+                self.assertEqual(self.files(), before | {lock: b""})
+
+    def test_an_uninstall_removes_the_hook_of_a_debugger_not_ready_and_is_no_success(
+        self,
+    ) -> None:
+        for cause in self.CAUSES:
+            with self.subTest(cause):
+                self.fresh_camera("uninstall")
+                self.break_debugger(cause)
+                self.assert_ended_not_ready(*self.run_mode("uninstall"))
+                self.assertEqual(self.preload.read_bytes(), LAUNCHER_LINE + b"\n")
+                for remote in inst6400.COMPANION_DESTS.values():
+                    self.assertFalse(self.camera.cam(remote).exists())
+
+    def test_not_ready_at_the_close_is_never_a_success(self) -> None:
+        for mode, cause in itertools.product(self.MODES, self.CAUSES):
+            with self.subTest(mode=mode, cause=cause):
+                self.fresh_camera(mode)
+
+                def then_break(worker: str, nonce: str, cause: str = cause) -> None:
+                    self.camera.run_worker(worker, nonce)
+                    self.break_debugger(cause)
+
+                self.camera.on_launch = then_break
+                self.assert_ended_not_ready(*self.run_mode(mode))
+                # The check came before the run was marked closed.
+                self.assertRegex(self.camera.cam(RUN).read_text("ascii"), r"\Aused ")
+
+    def test_a_launcher_that_stops_loading_is_never_a_success(self) -> None:
+        """Its bytes still read back right, so only the loader tells."""
+        warning = (
+            f"ERROR: ld.so: object '{LAUNCHER_LINE.decode()}' from /etc/ld.so.preload "
+            "cannot be preloaded: ignored."
+        )
+        for mode, locked in itertools.product(self.MODES, (False, True)):
+            with self.subTest(mode=mode, locked=locked):
+                self.fresh_camera(mode)
+
+                def warn(
+                    answer: inst6400.ExecResult, _nonce: str, locked: bool = locked
+                ) -> inst6400.ExecResult:
+                    text = "__A6400_SDBOOT_LOCKED__\n" if locked else answer.output
+                    return inst6400.ExecResult(int(locked), f"{warning}\n{text}")
+
+                with self.reply_changed("close", warn):
+                    rc, out, err = self.run_mode(mode)
+                self.assert_ended_not_ready(rc, out, err)
+                self.assertEqual(len(self.camera.ops("exec")), 3)  # no second try
+                self.assertIn(f"camera loader: {warning!r}", err)
+                self.assertEqual(self.record()["loader_warnings"], [warning])
 
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
@@ -2452,11 +2626,32 @@ class CommandLimitTests(unittest.TestCase):
         for command in (
             inst6400.stage_command(nonce, None, 100),
             inst6400.stage_command(nonce, b"closed", 100),
+            inst6400.stage_command(nonce, b"closed", 100, check_debugger=False),
             inst6400.launch_command(inst6400.stage_paths(nonce)["worker"], nonce),
             inst6400.close_command(nonce, "PRELOAD_REPAIRED"),
         ):
             self.assertLess(len(command.encode()), 4064)
             self.assertNotIn('"', command)
+
+    def test_the_check_names_the_released_debugger_files(self) -> None:
+        check = inst6400.ready_check()
+        for asset in (
+            usb_debugger_compat.DEFAULT_PAYLOAD_LAUNCHER,
+            usb_debugger_compat.DEFAULT_PAYLOAD_DAEMON,
+        ):
+            pinned = usb_debugger_compat.PAYLOAD_ASSETS[asset]
+            self.assertIn(
+                f"sha256sum /setting/{pinned['filename']} | $b grep -q ^{pinned['sha256']} ",
+                check,
+            )
+
+    def test_the_installer_starts_on_a_python_without_pyelftools(self) -> None:
+        # The runbook runs it with `uv run --no-project python`.
+        code = (
+            "import sys\nsys.modules['elftools'] = None\n"
+            "import tools.research.a6400_sd_boot_install"
+        )
+        subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, check=True)
 
     def test_an_exec_of_a_full_frame_is_refused_before_it_is_sent(self) -> None:
         sent: list[str] = []

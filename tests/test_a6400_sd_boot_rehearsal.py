@@ -40,6 +40,20 @@ JOINT_HOOK = b"\x7fELF/setting/a6400_usb_debugd.elf\0/setting/disable_sd_boot\0/
 WIFISYNC = (
     struct.pack("<III32s", 0x444F4D53, 2, 0x2C, b"WiFiSync") + b"autostart_no_cfg\0"
 )
+# Stand-ins for the debugger's two pinned files, and what makes a process take them for the pinned ones.
+DEBUGGER_FILES = {
+    installer.DEBUGGER_PRELOAD_ENTRY: b"\x7fELF launcher",
+    installer.DEBUGGER_EXE: b"\x7fELF daemon",
+}
+PINS = {path: installer.sha256_bytes(data) for path, data in DEBUGGER_FILES.items()}
+SET_PINS = (
+    "from tools.research import a6400_sd_boot_install as m\n"
+    f"m.DEBUGGER_PINS.update({PINS!r})\n"
+)
+FAKE_DEBUGGER = (
+    f"{SET_PINS}import sys\nfrom tools.research import a6400_sd_boot_rehearsal as r\n"
+    "raise SystemExit(r.main(['fake-debugger', *sys.argv[1:]]))\n"
+)
 NEED = ("sh", "sha1sum", "sha256sum", "cut", "tar", "cmp", "dd", "grep", "flock")
 
 
@@ -99,11 +113,14 @@ class SyntheticParts:
         (setting / "updater" / "dat4").write_bytes(b"\0\0")
         (etc / "toprc").write_bytes(b"TOPRC")
         if self.debugger_files:
-            (setting / "a6400_usb_debugd.elf").write_bytes(b"\x7fELF real daemon")
-            (setting / "usb_debug_launcher.so").write_bytes(b"\x7fELF real launcher")
+            for remote, data in DEBUGGER_FILES.items():
+                (setting / Path(remote).name).write_bytes(data)
         if self.preload is not None:
             (etc / "ld.so.preload").write_bytes(self.preload)
         return ["synthetic trees"]
+
+    def debugger(self) -> dict[str, bytes]:
+        return DEBUGGER_FILES
 
     def shim(self, work: Path) -> tuple[int, list[str]]:
         del work
@@ -131,6 +148,14 @@ class RehearsalTests(unittest.TestCase):
         )
         self.parts = SyntheticParts()
         self.printed = ""
+        self.enterContext(mock.patch.dict(installer.DEBUGGER_PINS, PINS))
+        self.enterContext(
+            mock.patch.object(
+                rehearsal.Rehearsal,
+                "prefix",
+                lambda _, camera: [sys.executable, "-c", FAKE_DEBUGGER, str(camera)],
+            )
+        )
 
     def rehearse(self, patch: str = "", *, held: bool = False) -> tuple[int, str]:
         """Rehearse with an installer that runs ``patch`` on its own module ``m`` before ``main()``.
@@ -139,7 +164,7 @@ class RehearsalTests(unittest.TestCase):
         steps that hold a worker take long, so they do nothing unless the test is about them (``held``).
         """
         code = (
-            "from tools.research import a6400_sd_boot_install as m\n"
+            f"{SET_PINS}"
             "m.wait_for_done.__kwdefaults__.update(timeout=15.0, interval=0.5)\n"
             f"{patch}\nraise SystemExit(m.main())\n"
         )
@@ -211,6 +236,7 @@ class RehearsalTests(unittest.TestCase):
             self.assertEqual(repaired.read_bytes(), DEBUGGER_LINE)
         for count in (1, 2):
             self.assertIn(f"the loader's {count} warning(s) came before", text)
+        self.assertIn("disable_usb_debug there: install exited 2", text)
         # Each killed or late worker had its own camera, and nothing of it is left.
         self.assertIn("uninstall exited 0 and the next install exited 0", text)
         self.assertIn("the install ended at its own time limit with exit 4", text)
@@ -251,8 +277,54 @@ class RehearsalTests(unittest.TestCase):
         )
         self.assertEqual(
             (camera / "setting/a6400_usb_debugd.elf").read_bytes(),
-            b"\x7fELF real daemon",
+            DEBUGGER_FILES[installer.DEBUGGER_EXE],
         )
+
+    def test_only_the_pinned_debugger_files_go_into_the_trees(self) -> None:
+        parts = rehearsal.RealParts(self.out, self.out)
+        names = (installer.DEFAULT_PAYLOAD_LAUNCHER, installer.DEFAULT_PAYLOAD_DAEMON)
+        for name, data in zip(names, DEBUGGER_FILES.values()):
+            with self.assertRaisesRegex(rehearsal.StepFailed, "--debugger-root"):
+                parts.debugger()
+            (self.out / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.out / name).write_bytes(data)
+        self.assertEqual(parts.debugger(), DEBUGGER_FILES)
+        (self.out / names[1]).write_bytes(b"\x7fELF other")
+        with self.assertRaisesRegex(rehearsal.StepFailed, "--debugger-root"):
+            parts.debugger()
+
+    def test_an_installer_that_passes_over_a_debugger_not_ready_fails(self) -> None:
+        for name, patch, why in (
+            (
+                "the install starts",
+                (
+                    "real = m._stage_and_launch\n"
+                    "def stage(*a, **kw):\n"
+                    "    real(*a, **{**kw, 'check_debugger': False})\n"
+                    "m._stage_and_launch = stage"
+                ),
+                "install exited 4, not 2 with",
+            ),
+            (
+                "the closing answer is not looked at",
+                (
+                    "real = m.close_run\n"
+                    "def close(*a):\n"
+                    "    try:\n"
+                    "        real(*a)\n"
+                    "    except m.StateUnknown:\n"
+                    "        pass\n"
+                    "m.close_run = close"
+                ),
+                "uninstall exited 0, not 4 with",
+            ),
+        ):
+            with self.subTest(installer=name):
+                shutil.rmtree(self.out)
+                self.out.mkdir()
+                rc, text = self.rehearse(patch)
+                self.assert_failed_at(rc, text, "debugger-not-ready", why)
+                self.assertRegex(text, r"\| uninstall +\| NOT RUN +\|")
 
     def test_a_worker_that_ignores_two_strikes_fails_and_stops_the_run(self) -> None:
         self.parts.worker = self.parts.worker.replace("-ge 2 ]", "-ge 9 ]")
@@ -496,9 +568,9 @@ class RehearsalTests(unittest.TestCase):
                 "the refused run tries twice",
                 (
                     "real = m._stage_and_launch\n"
-                    "def stage(session, nonce, *rest):\n"
+                    "def stage(session, nonce, *rest, **kw):\n"
                     "    try:\n"
-                    "        real(session, nonce, *rest)\n"
+                    "        real(session, nonce, *rest, **kw)\n"
                     "    except m.Refused:\n"
                     "        session.exec(m.stage_command(nonce, None, 64))\n"
                     "        raise\n"
@@ -620,7 +692,7 @@ class RehearsalTests(unittest.TestCase):
                 rehearsal.StepFailed, f"MLV2_COMPACT_LIBC.*{missing}"
             ),
         ):
-            rehearsal.RealParts(self.out).build(dest)
+            rehearsal.RealParts(self.out, self.out).build(dest)
         self.assertFalse(dest.exists())
 
     def test_a_failed_shim_check_fails_the_run(self) -> None:
@@ -705,6 +777,9 @@ class RehearsalTests(unittest.TestCase):
         camera = self.out / "camera"
         (camera / "tmp_bt").mkdir(parents=True)
         (camera / "setting").mkdir()
+        for remote, data in DEBUGGER_FILES.items():
+            (camera / remote.lstrip("/")).write_bytes(data)
+            (camera / remote.lstrip("/")).chmod(0o755)
         mounts = camera / rehearsal.MOUNTS
         nonce, other = "a" * 32, "b" * 32
         run_file = camera / installer.RUN_PATH.lstrip("/")

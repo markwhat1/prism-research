@@ -29,6 +29,11 @@ Every mode that writes holds one kernel lock on the camera, ``flock`` on a file 
 its children hold it until the last of them ends. Nothing can force it: while it is held a run is
 refused (exit 2), so wait and run the same command again.
 
+An ``install`` and a ``repair-preload`` are refused, and no mode that writes exits 0, unless the USB debugger can
+start again: its two files have their pinned SHA-256, its daemon is executable, and neither
+``/setting/disable_usb_debug`` nor ``/setting/run_once.sh`` exists. At the end a loader warning counts as not ready
+too. A run that did its work and then finds that ends with exit 4: leave the camera on.
+
 The debugger transport stays in Python: it is glue around the Python ``tools.camera_debugger``
 client and this installer (``tools/AGENTS.md``).
 """
@@ -55,6 +60,11 @@ from types import FrameType
 from typing import Protocol, Self, cast
 
 from project_paths import PROJECT_ROOT
+from src.a6400.targets.usb_debugger_compat import (
+    DEFAULT_PAYLOAD_DAEMON,
+    DEFAULT_PAYLOAD_LAUNCHER,
+    PAYLOAD_ASSETS,
+)
 from tools.research.a6400a_sd_boot_install import (
     COMPANION_DESTS,
     HOOK_NAME,
@@ -85,6 +95,19 @@ STOCK_BAK_PATH = "/etc/ld.so.preload.stock_bak"
 DISABLE_MARKER = "/setting/disable_sd_boot"
 # The joint form (spec #65): its hook acts only in the debugger, and its card package is exactly this.
 DEBUGGER_EXE = "/setting/a6400_usb_debugd.elf"
+# What the debugger needs to start again after a restart: its two files whole, the daemon executable, and
+# neither of the two files that stop or replace a start.
+DEBUGGER_PINS = {
+    DEBUGGER_PRELOAD_ENTRY: str(PAYLOAD_ASSETS[DEFAULT_PAYLOAD_LAUNCHER]["sha256"]),
+    DEBUGGER_EXE: str(PAYLOAD_ASSETS[DEFAULT_PAYLOAD_DAEMON]["sha256"]),
+}
+DEBUGGER_STOPS = ("/setting/disable_usb_debug", "/setting/run_once.sh")
+READY_RULE = (
+    f"{' and '.join(DEBUGGER_PINS)} must be the pinned files, {DEBUGGER_EXE} must be executable, and neither "
+    f"{' nor '.join(DEBUGGER_STOPS)} may exist"
+)
+# The runbook quotes this sentence.
+NOT_READY = "the USB debugger may not start again after a restart; leave the camera on"
 IM_EXE = "/usr/bin/im.elf"
 JOINT_MEMBERS = [
     "guard",
@@ -124,6 +147,7 @@ NO_RAM_TAG = "__A6400_SDBOOT_NO_RAM__"
 LOCKED_TAG = "__A6400_SDBOOT_LOCKED__"
 MOVED_TAG = "__A6400_SDBOOT_MOVED__"
 FULL_TAG = "__A6400_SDBOOT_FULL__"
+NOT_READY_TAG = "__A6400_SDBOOT_DEBUGGER_NOT_READY__"
 CLOSED_TAG = "__A6400_SDBOOT_CLOSED__"
 STAGE_TAG = "__A6400_SDBOOT_STAGE__"
 LAUNCH_TAG = "__A6400_SDBOOT_LAUNCHED__"
@@ -138,7 +162,7 @@ LOADER_WARNING = re.compile(
 # Exit codes of the debugger modes: refused, or interrupted before the stage, so no camera change; stopped
 # with a known state, every file read back if a worker was launched; stopped with the camera state unknown: an
 # interrupt once the stage began, and after the launch any lost answer (the closing exec's too), local error or
-# incomplete read-back.
+# incomplete read-back. RC_UNKNOWN is also the end of a run that did its work and then found NOT_READY.
 RC_REFUSED = 2
 RC_FAILED = 3
 RC_UNKNOWN = 4
@@ -529,12 +553,30 @@ def locked_command(body: str) -> str:
     )
 
 
-def stage_command(nonce: str, run_before: bytes | None, need_kib: int) -> str:
+def ready_check() -> str:
+    """Shell for a ``locked_command`` body: stop unless the USB debugger can start again (``READY_RULE``)."""
+    tests = [f"[ -x {DEBUGGER_EXE} ]"]
+    tests += [f"[ ! -e {path} ]" for path in DEBUGGER_STOPS]
+    tests += [
+        f"$b sha256sum {path} | $b grep -q ^{pin}"
+        for path, pin in DEBUGGER_PINS.items()
+    ]
+    return f"{' && '.join(tests)} || {{ echo {NOT_READY_TAG} ; exit 1 ; }}"
+
+
+def stage_command(
+    nonce: str,
+    run_before: bytes | None,
+    need_kib: int,
+    *,
+    check_debugger: bool = True,
+) -> str:
     """The one exec that makes this run's folder and authorizes its worker, if no other run came between.
 
-    ``run_before`` is the run file as the PC read it (None: missing). The older folders go before the space
-    check, so that leftovers cannot block every later run. The camera's BusyBox has no ``df``: writing a file
-    of ``need_kib`` is the check.
+    It makes nothing unless the debugger can start again; an uninstall leaves that check to its closing exec,
+    so that the hook can always be removed. ``run_before`` is the run file as the PC read it (None: missing).
+    The older folders go before the space check, so that leftovers cannot block every later run. The camera's
+    BusyBox has no ``df``: writing a file of ``need_kib`` is the check.
     """
     stage = stage_paths(nonce)["dir"]
     unchanged = (
@@ -544,6 +586,7 @@ def stage_command(nonce: str, run_before: bytes | None, need_kib: int) -> str:
     )
     return locked_command(
         f"{unchanged} || {{ echo {MOVED_TAG} ; exit 1 ; }} ; "
+        f"{f'{ready_check()} ; ' if check_debugger else ''}"
         f"$b rm -rf {RUN_ROOT} && $b mkdir {RUN_ROOT} {stage} || exit 1 ; "
         f"$b dd if=/dev/zero of={stage}/space bs=1024 count={need_kib} || "
         f"{{ $b rm -rf {RUN_ROOT} ; echo {FULL_TAG} ; exit 1 ; }} ; "
@@ -553,11 +596,13 @@ def stage_command(nonce: str, run_before: bytes | None, need_kib: int) -> str:
 
 
 def close_command(nonce: str, word: str) -> str:
-    """The one exec that ends a run the PC has read back: its worker is gone, its receipt is there, all is synced."""
+    """The one exec that ends a run the PC has read back: its worker is gone, its receipt is there, the debugger
+    can start again, all is synced."""
     receipt = done_receipt(nonce, word).decode("ascii").strip()
     return locked_command(
         f"case $($b cat {RUN_PATH}) in 'used {nonce}') ;; *) exit 1 ;; esac ; "
         f"case $($b cat {stage_paths(nonce)['done']}) in '{receipt}') ;; *) exit 1 ;; esac ; "
+        f"{ready_check()} ; "
         f"$b sync && echo closed {nonce} > {RUN_PATH} && "
         f"case $($b cat {RUN_PATH}) in 'closed {nonce}') echo {CLOSED_TAG}:{nonce}:OK ;; *) exit 1 ;; esac"
     )
@@ -852,6 +897,9 @@ class CameraSession:
         reply = self.transport.exec(command)
         warnings, rest = split_loader_warnings(reply.output)
         self.loader_warnings += warnings
+        for line in warnings:
+            # A name can be any bytes, control characters too.
+            print(f"camera loader: {line!r}", file=sys.stderr)
         return ExecResult(reply.status, rest, reply.truncated)
 
 
@@ -1087,8 +1135,14 @@ def _stage_and_launch(
     nonce: str,
     run_before: bytes | None,
     uploads: list[tuple[Path, str]],
+    *,
+    check_debugger: bool = True,
+    allow_warnings: bool = True,
 ) -> None:
-    """Make and authorize the run's folder with one exec, push ``uploads``, launch the worker with one exec."""
+    """Make and authorize the run's folder with one exec, push ``uploads``, launch the worker with one exec.
+
+    Without ``allow_warnings`` a loader warning in the stage's reply is refused, with nothing pushed or launched.
+    """
     paths = stage_paths(nonce)
     need_kib = stage_need_kib(uploads)
     refusals = {
@@ -1097,10 +1151,13 @@ def _stage_and_launch(
         "command again; nothing can force the lock",
         MOVED_TAG: f"another run or command changed {RUN_PATH} after this run read it. Run the same command again",
         FULL_TAG: f"{TMP_BT} does not have the {need_kib} KiB this run needs",
+        NOT_READY_TAG: f"{NOT_READY}. This was checked and did not hold: {READY_RULE}",
     }
     session.stage_begun = True
     try:
-        staged = session.exec(stage_command(nonce, run_before, need_kib))
+        staged = session.exec(
+            stage_command(nonce, run_before, need_kib, check_debugger=check_debugger)
+        )
     except TransportError as exc:
         raise RunFailed(
             f"stage exec failed ({exc}); nothing under /setting or /etc was changed"
@@ -1113,6 +1170,12 @@ def _stage_and_launch(
         raise RunFailed(
             f"stage dir {paths['dir']} was not created and verified (status {staged.status}, "
             f"output {answer!r}); nothing under /setting or /etc was changed"
+        )
+    if session.loader_warnings and not allow_warnings:
+        raise Refused(
+            f"the camera's loader cannot load a library that {PRELOAD_PATH} names (its warnings are above). If it "
+            f"is {PRELOAD_ENTRY}, run --mode uninstall first. No worker was launched; the run's empty folder in "
+            "the camera's RAM stays"
         )
     for local, remote in uploads:
         try:
@@ -1136,14 +1199,28 @@ def _stage_and_launch(
 
 
 def close_run(session: CameraSession, nonce: str, word: str) -> None:
-    """The closing exec, after the read-back: only its own answer makes the run a success."""
+    """The closing exec, after the read-back: only its own answer makes the run a success.
+
+    The preload is right by now, so a loader warning in the reply means that a library in it does not load.
+    """
     deadline = session.clock() + CLOSE_LOCK_WAIT_S
     while True:
+        warnings_before = len(session.loader_warnings)
         try:
             closed = session.exec(close_command(nonce, word))
         except TransportError as exc:
             raise StateUnknown(f"the closing exec failed ({exc})") from exc
         answer = closed.answer
+        warned = len(session.loader_warnings) > warnings_before
+        if warned or answer == NOT_READY_TAG:
+            why = (
+                f"the camera's loader cannot load a library that {PRELOAD_PATH} names"
+                if warned
+                else f"this was checked and did not hold: {READY_RULE}"
+            )
+            raise StateUnknown(
+                f"{NOT_READY}. The closing exec answered status {closed.status} with {answer!r}; {why}"
+            )
         if closed.status == 0 and answer == f"{CLOSED_TAG}:{nonce}:OK":
             return
         if answer != LOCKED_TAG or session.clock() >= deadline:
@@ -1266,6 +1343,7 @@ def run_install(
         nonce,
         run_before,
         stage_preload(session, nonce, before, expected_preload) + uploads,
+        allow_warnings=False,
     )
     word = "INSTALLED_INERT" if inert else "INSTALLED"
     wait_for_done(session, nonce, word)
@@ -1336,6 +1414,7 @@ def run_uninstall(
         nonce,
         run_before,
         stage_preload(session, nonce, before, expected_preload) + uploads,
+        check_debugger=False,
     )
     wait_for_done(session, nonce, "UNINSTALLED")
 
@@ -1524,8 +1603,9 @@ def run_debugger_mode(
             )
             out_dir = _new_artifacts_dir(args.output_dir or default_dir)
             stage_line = (
-                f"  exec (stage): {stage_command(nonce, None, STAGE_SPARE_KIB)} ; count grows by the KiB of this "
-                f"run's files, and if {RUN_PATH} exists the test is for the SHA-1 this run reads first"
+                f"  exec (stage): {stage_command(nonce, None, STAGE_SPARE_KIB, check_debugger=mode != 'uninstall')} ; "
+                f"count grows by the KiB of this run's files, and if {RUN_PATH} exists the test is for the SHA-1 "
+                "this run reads first"
             )
             if mode == "install":
                 try:
@@ -1719,7 +1799,7 @@ def run_debugger_mode(
             signals.held = True
             record.update(outcome="refused", error=str(exc))
             _write_record(out_dir, record)
-            return refuse(f"{exc}; nothing was changed on the camera")
+            return refuse(f"{exc}; nothing was changed on the camera's flash")
         except (RunFailed, StateUnknown) as exc:
             signals.held = True
             unknown = isinstance(exc, StateUnknown)
