@@ -1393,6 +1393,17 @@ class Rehearsal:
             args[args.index("--build") + 1] = str(build)
             return self.installer(camera, *args, "--worker-only")
 
+        # It takes the two lines and nothing else, so a preload with blank lines is refused first.
+        preload = camera / "etc/ld.so.preload"
+        if preload.read_bytes() != DEBUGGER_LINE + HOOK_LINE:
+            rc, text = install(other, "worker-only-blank-lines")
+            expect(
+                rc == installer.RC_REFUSED and "never changes it" in text,
+                f"a worker-only install over another preload exited {rc}: {text[-900:]}",
+            )
+            self.expect_trees(camera, before, set(), set())
+            preload.write_bytes(DEBUGGER_LINE + HOOK_LINE)
+            before = camera_trees(camera)
         rc, text = install(other, "worker-only")
         expect(
             rc == 0 and '"worker_installed_inert"' in text,
