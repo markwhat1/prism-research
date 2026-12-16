@@ -2,10 +2,10 @@
 # DIAGNOSTIC worker for ILCE-6400 FW 2.00, markwhat1/a6400-wifi#73. Never ship it.
 #
 # Do the install's writes freeze the camera when the worker never reads the card after
-# them? This is sd_boot_ilce6400_stop_only.sh with the shipped MLV2.TAR, whose guard does
-# install the patches; tests/test_mlv2_sd_boot_patch_exit.py holds every other change.
-# The worker records every im.elf thread at 5, 30 and 90 s, then the loader's log, and
-# ends. The patches stay until a battery pull. It never clears its strike.
+# them? This is sd_boot_ilce6400_stop_only.sh with the shipped MLV2.TAR, whose guard
+# patches im.elf; tests/test_mlv2_sd_boot_patch_exit.py lists every change. It records
+# every im.elf thread at 5, 30 and 90 s, then the loader's log, and ends. The patches
+# stay until a battery pull. It never clears its strike.
 #
 # One stop: a start that finds the record, any strike or no strike file ends before the
 # guard call. The record never passes 64 KiB. In /setting only it, mlv2_sd_strikes,
@@ -457,7 +457,7 @@ for at in 5 30 90; do
     capture raw || lost
     put_sample "$at" "$up_now"
 done
-# Did the hooks run without a MENU press? The shim logs core_load to RAM when they do.
+# core_load in the shim's RAM log: the hooks ran without a MENU press.
 {
     echo "HOOKS files:" *
     if [ -e "$mods/mod_loader.log" ]; then
