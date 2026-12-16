@@ -11,6 +11,9 @@
 # MLV2_ILCE6400_STOP_ONLY=1 (joint form only) builds a diagnostic package, never to be shipped: both guards
 # stop and resume im.elf without any write (MLV2_SKIP_POKE), and the worker is sd_boot_ilce6400_stop_only.sh
 # (markwhat1/a6400-wifi#73). Everything else is the joint build.
+# MLV2_ILCE6400_PATCH_EXIT=1 (joint form only, not with the switch above) builds that issue's second
+# diagnostic package, never to be shipped: the joint build with the worker sd_boot_ilce6400_patch_exit.sh.
+# It is refused unless MLV2.TAR is the shipped one, byte for byte.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 usage() {
@@ -45,6 +48,12 @@ fi
 STOP_ONLY="${MLV2_ILCE6400_STOP_ONLY:-0}"
 if [[ "$STOP_ONLY" != 0 && ( "$STOP_ONLY" != 1 || "$FORM" != joint ) ]]; then
     echo "MLV2_ILCE6400_STOP_ONLY must be 0 or 1, and 1 needs MLV2_ILCE6400_FORM=joint" >&2
+    exit 2
+fi
+PATCH_EXIT="${MLV2_ILCE6400_PATCH_EXIT:-0}"
+if [[ "$PATCH_EXIT" != 0 && ( "$PATCH_EXIT" != 1 || "$FORM" != joint || "$STOP_ONLY" == 1 ) ]]; then
+    echo "MLV2_ILCE6400_PATCH_EXIT must be 0 or 1, and 1 needs MLV2_ILCE6400_FORM=joint" \
+        "without MLV2_ILCE6400_STOP_ONLY=1" >&2
     exit 2
 fi
 # poke() has no caller in the stop-only guard.
@@ -281,6 +290,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
                 sd_pkg=(--wifisync-auto-on "$OUT/wifisync/WiFiSync-auto-on.mod")
             fi
             if [[ "$STOP_ONLY" == 1 ]]; then sd_pkg+=(--stop-only); fi
+            if [[ "$PATCH_EXIT" == 1 ]]; then sd_pkg+=(--patch-exit); fi
             python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET" "${sd_pkg[@]}"
         fi
     fi

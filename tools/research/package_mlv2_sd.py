@@ -16,6 +16,9 @@ TMP_BT_BYTES = 1024 * 1024
 PAGE_BYTES = 4096
 # What mlv2_guard.c prints in place of its writes when built with MLV2_SKIP_POKE.
 SKIP_POKE_MARK = b"SKIP_POKE plan=6 writes=0"
+# The shipped joint MLV2.TAR. The patch-exit package must hold exactly this one, so that it and the
+# shipped package differ only in the worker.
+SHIPPED_JOINT_TAR_SHA256 = "eb341b97f493333526413acea0b85bb7e46634ac0f485c1d93218c640d72b36b"
 
 
 def _tmpfs_pages(size: int) -> int:
@@ -66,6 +69,7 @@ def build_mlv2_sd_package(
     script_out: Path | None = None,
     wifisync_auto_on: Path | None = None,
     stop_only: bool = False,
+    patch_exit: bool = False,
 ) -> dict[str, object]:
     """Write card/MLV2.TAR and companion/mlv2_sd_boot.sh for one build.
 
@@ -76,6 +80,9 @@ def build_mlv2_sd_package(
     stop_only pins the digest in the diagnostic worker of markwhat1/a6400-wifi#73 instead of the shipped one.
     It takes only the joint form, whose exact members the installer requires, and only a guard built with
     MLV2_SKIP_POKE.
+
+    patch_exit does the same with that issue's second diagnostic worker, which installs the patches and ends.
+    It takes only the shipped joint archive, byte for byte (SHIPPED_JOINT_TAR_SHA256).
     """
     norm_target = {
         "a6100": "ilce_6100",
@@ -95,6 +102,10 @@ def build_mlv2_sd_package(
             raise ValueError("The joint form keeps the default bundle; --mod, --dir and --slim replace it")
         wifisync = read_auto_on_wifisync(wifisync_auto_on)
 
+    if stop_only and patch_exit:
+        raise ValueError("The stop-only and patch-exit diagnostic packages exclude each other")
+    if patch_exit and wifisync is None:
+        raise ValueError("The patch-exit diagnostic package exists only as the joint ILCE-6400 form")
     if stop_only and wifisync is None:
         raise ValueError("The stop-only diagnostic package exists only as the joint ILCE-6400 form")
 
@@ -191,8 +202,16 @@ def build_mlv2_sd_package(
                 f"(guard {len(members['guard'])} B, archive {len(payload)} B)"
             )
 
+    digest = hashlib.sha256(payload).hexdigest()
+    if patch_exit and digest != SHIPPED_JOINT_TAR_SHA256:
+        raise ValueError(
+            f"The patch-exit package needs the shipped joint archive {SHIPPED_JOINT_TAR_SHA256}; this build's is {digest}"
+        )
+
     if stop_only:
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_stop_only.sh"
+    elif patch_exit:
+        sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_patch_exit.sh"
     elif norm_target == "ilce_7rm4a":
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce7rm4a.sh"
     elif norm_target == "ilce_7m3":
@@ -203,7 +222,6 @@ def build_mlv2_sd_package(
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400.sh"
     body = (PROJECT_ROOT / sh_template).read_text(encoding="ascii")
     header, body = body.split("\n", 1)
-    digest = hashlib.sha256(payload).hexdigest()
     # ILCE-6400 FW 2.00 (8.2.6.0) ships BusyBox v1.13.4 which has sha1sum (no sha256sum).
     script_digest = hashlib.sha1(payload).hexdigest() if norm_target == "ilce_6400" else digest
     script_text = f"{header}\nset -- {script_digest}\n{body}"
@@ -268,6 +286,11 @@ def main(argv: list[str] | None = None):
         action="store_true",
         help="Diagnostic, never shipped (a6400-wifi#73): the worker that only stops and resumes im.elf.",
     )
+    parser.add_argument(
+        "--patch-exit",
+        action="store_true",
+        help="Diagnostic, never shipped (a6400-wifi#73): the shipped archive with the worker that patches and ends.",
+    )
     args = parser.parse_args(argv)
     res = build_mlv2_sd_package(
         args.build,
@@ -278,6 +301,7 @@ def main(argv: list[str] | None = None):
         dirs=args.dir,
         wifisync_auto_on=args.wifisync_auto_on,
         stop_only=args.stop_only,
+        patch_exit=args.patch_exit,
     )
     print(
         f"Packaged MLV2.TAR ({res['tar_bytes']} B, sha256={str(res['tar_sha256'])[:12]}...) "
