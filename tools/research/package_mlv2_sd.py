@@ -14,6 +14,8 @@ SMOD_V2_FLAG_AUTO_ON = 8
 # The ILCE-6400 FW 2.00 firmware mounts /tmp_bt itself, at 1 MiB, and the worker unpacks there.
 TMP_BT_BYTES = 1024 * 1024
 PAGE_BYTES = 4096
+# What mlv2_guard.c prints in place of its writes when built with MLV2_SKIP_POKE.
+SKIP_POKE_MARK = b"SKIP_POKE plan=6 writes=0"
 
 
 def _tmpfs_pages(size: int) -> int:
@@ -63,12 +65,17 @@ def build_mlv2_sd_package(
     card_out: Path | None = None,
     script_out: Path | None = None,
     wifisync_auto_on: Path | None = None,
+    stop_only: bool = False,
 ) -> dict[str, object]:
     """Write card/MLV2.TAR and companion/mlv2_sd_boot.sh for one build.
 
     wifisync_auto_on selects the joint ILCE-6400 form (MLV2_ILCE6400_FORM=joint in build_wsl.sh): the
     default bundle with its pinned assets and the small guard only, then that file as WiFiSync.mod, within
     the installer's 1 MiB cap and with room to unpack in the camera's 1 MiB /tmp_bt.
+
+    stop_only pins the digest in the diagnostic worker of markwhat1/a6400-wifi#73 instead of the shipped one.
+    It takes only the joint form, whose exact members the installer requires, and only a guard built with
+    MLV2_SKIP_POKE.
     """
     norm_target = {
         "a6100": "ilce_6100",
@@ -88,6 +95,9 @@ def build_mlv2_sd_package(
             raise ValueError("The joint form keeps the default bundle; --mod, --dir and --slim replace it")
         wifisync = read_auto_on_wifisync(wifisync_auto_on)
 
+    if stop_only and wifisync is None:
+        raise ValueError("The stop-only diagnostic package exists only as the joint ILCE-6400 form")
+
     guard_path = build / "companion/mlv2_guard_compact.elf"
     if not guard_path.is_file():
         if wifisync is not None:
@@ -101,6 +111,11 @@ def build_mlv2_sd_package(
         "mlv2.req": (build / "mlv2.req").read_bytes(),
         "core.bin": (build / "core.bin").read_bytes(),
     }
+    if stop_only != (SKIP_POKE_MARK in members["guard"]):
+        raise ValueError(
+            f"{guard_path} is {'not ' if stop_only else ''}a stop-only guard (MLV2_SKIP_POKE), and this package "
+            f"{'needs one' if stop_only else 'must not carry one'}"
+        )
     mod_list = list(mods or [])
     dir_list = list(dirs or [])
     for mod_path in mod_list:
@@ -176,7 +191,9 @@ def build_mlv2_sd_package(
                 f"(guard {len(members['guard'])} B, archive {len(payload)} B)"
             )
 
-    if norm_target == "ilce_7rm4a":
+    if stop_only:
+        sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_stop_only.sh"
+    elif norm_target == "ilce_7rm4a":
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce7rm4a.sh"
     elif norm_target == "ilce_7m3":
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce7m3.sh"
@@ -246,6 +263,11 @@ def main(argv: list[str] | None = None):
         type=Path,
         help="Joint ILCE-6400 form: add this auto-on WiFiSync build as WiFiSync.mod beside the default bundle.",
     )
+    parser.add_argument(
+        "--stop-only",
+        action="store_true",
+        help="Diagnostic, never shipped (a6400-wifi#73): the worker that only stops and resumes im.elf.",
+    )
     args = parser.parse_args(argv)
     res = build_mlv2_sd_package(
         args.build,
@@ -255,6 +277,7 @@ def main(argv: list[str] | None = None):
         mods=args.mod,
         dirs=args.dir,
         wifisync_auto_on=args.wifisync_auto_on,
+        stop_only=args.stop_only,
     )
     print(
         f"Packaged MLV2.TAR ({res['tar_bytes']} B, sha256={str(res['tar_sha256'])[:12]}...) "

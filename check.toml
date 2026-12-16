@@ -41,6 +41,7 @@ max_skips = 1665
 # test_<module>.py rule off for the files it covers.
 [map]
 "tools/native_camera/mlv2/*" = [
+    "tests/test_mlv2_sd_boot_stop_only.py",
     "tests/test_mlv2_sd_boot_hook.py",
     "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_mlv2_sd_boot_strikes.py",
@@ -51,12 +52,14 @@ max_skips = 1665
     "tests/test_a6400_sd_boot_rehearsal.py",
 ]
 "tools/research/package_mlv2_sd.py" = [
+    "tests/test_mlv2_sd_boot_stop_only.py",
     "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_a6400_sd_boot_rehearsal.py",
 ]
 "tools/research/a6400_sd_boot_rehearsal.py" = ["tests/test_a6400_sd_boot_rehearsal.py"]
 # The SD worker host harness the strike tests and the rehearsal share.
 "tests/mlv2_sd_boot_harness.py" = [
+    "tests/test_mlv2_sd_boot_stop_only.py",
     "tests/test_mlv2_sd_boot_strikes.py",
     "tests/test_mlv2_sd_boot_ilce6400.py",
     "tests/test_a6400_sd_boot_rehearsal.py",

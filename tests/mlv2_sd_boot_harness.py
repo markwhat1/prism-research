@@ -126,6 +126,7 @@ HOST_APPLETS = frozenset(
         "cat",
         "chmod",
         "cut",
+        "dd",
         "grep",
         "mkdir",
         "mv",
@@ -140,8 +141,8 @@ HOST_APPLETS = frozenset(
     }
 )
 # Applets the stand-in models itself: sleep moves the fake clock, sync succeeds,
-# mount always fails, timeout runs its command without a limit.
-MODELLED_APPLETS = HOST_APPLETS | {"mount", "sleep", "sync", "timeout", "true"}
+# dmesg prints the plan's kernel log, mount always fails, timeout runs its command without a limit.
+MODELLED_APPLETS = HOST_APPLETS | {"dmesg", "mount", "sleep", "sync", "timeout", "true"}
 
 IM_PID = 321
 IM_START_TICKS = 1500
@@ -197,6 +198,9 @@ case "$applet" in
         ;;
     mount)
         exit 1
+        ;;
+    dmesg)
+        exec cat "$ctl/dmesg"
         ;;
     timeout)
         if [ "${1:-}" = -t ]; then shift; fi
@@ -343,6 +347,16 @@ def proc_stat_line(pid: int, comm: str, start_ticks: int) -> str:
     return " ".join(fields) + "\n"
 
 
+def proc_status(tid: int, name: str) -> str:
+    """The lines of ``/proc/<pid>/task/<tid>/status`` around the signal masks."""
+    return (
+        f"Name:\t{name}\nState:\tS (sleeping)\nTgid:\t{IM_PID}\nPid:\t{tid}\n"
+        "Threads:\t3\nSigQ:\t0/1500\nSigPnd:\t0000000000000400\n"
+        "ShdPnd:\t0000000000000000\nSigBlk:\tfffffffe7ffbfeff\n"
+        "SigIgn:\t0000000000001000\nCapBnd:\tffffffffffffffff\n"
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class BootPlan:
     """One simulated cold boot. Times are seconds of fake uptime after the boot starts."""
@@ -367,6 +381,11 @@ class BootPlan:
     fail: tuple[tuple[int, str], ...] = ()
     # Whether /proc/sys/kernel/random/boot_id exists.
     kernel_boot_id: bool = True
+    # im.elf's threads as (tid, name, wchan); none leaves /proc/<pid>/task out, which the
+    # shipped worker never reads.
+    im_threads: tuple[tuple[int, str, str], ...] = ()
+    # What dmesg prints.
+    kernel_log: str = ""
     tmp_bt_mounted: bool = True
     uptime_start: int = 20
     # Fake-time ceiling: a sleep past it fails the run (catches a worker that never ends).
@@ -640,6 +659,16 @@ class SdBootRig:
         (im_wing / "stat").write_text(
             proc_stat_line(IM_PID, "im.elf", IM_START_TICKS), encoding="ascii"
         )
+        for tid, name, wchan in plan.im_threads:
+            task = im_wing / "task" / str(tid)
+            task.mkdir(parents=True)
+            (task / "stat").write_text(
+                proc_stat_line(tid, name, IM_START_TICKS), encoding="ascii"
+            )
+            # The kernel writes no newline after wchan.
+            (task / "wchan").write_text(wchan, encoding="ascii")
+            (task / "status").write_text(proc_status(tid, name), encoding="ascii")
+        (dirs.ctl / "dmesg").write_text(plan.kernel_log, encoding="ascii")
         (dirs.wings / "mmca1").write_bytes(b"")
         reused_stat = dirs.wings / "stat-reused"
         reused_stat.write_text(

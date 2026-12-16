@@ -8,6 +8,9 @@
 # nflasha7), with its ld-linux.so.3 in the same folder. Both are checked by SHA-256, and the package takes
 # only the small guard linked against them: the static guard does not fit the camera's 1 MiB /tmp_bt.
 # Every other build may set MLV2_COMPACT_LIBC for its small guard, and takes the static one without a libc.
+# MLV2_ILCE6400_STOP_ONLY=1 (joint form only) builds a diagnostic package, never to be shipped: both guards
+# stop and resume im.elf without any write (MLV2_SKIP_POKE), and the worker is sd_boot_ilce6400_stop_only.sh
+# (markwhat1/a6400-wifi#73). Everything else is the joint build.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 usage() {
@@ -39,6 +42,14 @@ if [[ "$FORM" == joint && "$TARGET" != ilce_6400 && "$TARGET" != a6400 ]]; then
     echo "MLV2_ILCE6400_FORM=joint is for --target ilce_6400 only" >&2
     exit 2
 fi
+STOP_ONLY="${MLV2_ILCE6400_STOP_ONLY:-0}"
+if [[ "$STOP_ONLY" != 0 && ( "$STOP_ONLY" != 1 || "$FORM" != joint ) ]]; then
+    echo "MLV2_ILCE6400_STOP_ONLY must be 0 or 1, and 1 needs MLV2_ILCE6400_FORM=joint" >&2
+    exit 2
+fi
+# poke() has no caller in the stop-only guard.
+guard_defs=()
+if [[ "$STOP_ONLY" == 1 ]]; then guard_defs=(-DMLV2_SKIP_POKE=1 -Wno-unused-function); fi
 if [[ "$FORM" == joint && "${CI_SKIP_SYSROOT:-0}" == 1 ]]; then
     echo "MLV2_ILCE6400_FORM=joint builds the SD companions, which CI_SKIP_SYSROOT=1 skips" >&2
     exit 2
@@ -193,7 +204,7 @@ python3 tools/native_camera/mlv2/package.py "$OUT" --target "$TARGET"
 
 # On-camera guard (static ARM binary, runs as root over ptrace).
 "$CC" -static -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=softfp \
-    "${target_defs[@]}" "$D/mlv2_guard.c" -o "$OUT/mlv2_guard_arm"
+    "${target_defs[@]}" "${guard_defs[@]}" "$D/mlv2_guard.c" -o "$OUT/mlv2_guard_arm"
 
 # Optional compact dynamic guard (~14 KiB vs 525 KiB static) across CXD90045 targets when a
 # compatible BIONZ X libc-2.11.2.so is available locally (fail-closed if absent).
@@ -217,7 +228,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" ]]; then
             -nostdlib -fno-stack-protector \
             -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -U_TIME_BITS -D_TIME_BITS=32 \
             -U_FILE_OFFSET_BITS -D_FILE_OFFSET_BITS=32 \
-            "${target_defs[@]}" \
+            "${target_defs[@]}" "${guard_defs[@]}" \
             -Wl,-e,_start,-z,defs,-z,max-page-size=4096,--dynamic-linker=/lib/ld-linux.so.3,--build-id=none,--hash-style=both \
             tools/native_camera/probe_start.S "$D/mlv2_guard.c" \
             "${compact_libs[@]}" -lgcc \
@@ -269,6 +280,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
                 bash mods/wifisync/build_wsl.sh "$OUT/wifisync" --auto-on-out "$OUT/wifisync/WiFiSync-auto-on.mod"
                 sd_pkg=(--wifisync-auto-on "$OUT/wifisync/WiFiSync-auto-on.mod")
             fi
+            if [[ "$STOP_ONLY" == 1 ]]; then sd_pkg+=(--stop-only); fi
             python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET" "${sd_pkg[@]}"
         fi
     fi
