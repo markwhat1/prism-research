@@ -20,6 +20,7 @@ Modes:
     holds the USB debugger's entry; it stages its files in RAM under ``/tmp_bt/a6400_sdboot/<nonce>``,
     starts the worker detached with one ``exec``, polls the worker's done file, reads every result
     back and closes the run with one more ``exec``. ``--inert`` keeps ``/setting/disable_sd_boot``.
+    ``--inert --worker-only`` replaces ``/setting/mlv2_sd_boot.sh`` and writes nothing else.
     ``full-install`` and ``full-uninstall`` stay closed under every flag combination.
   - ``repair-preload --preload-copy FILE --preload-sha256 HEX`` with ``--transport debugger``: puts
     the original ``/etc/ld.so.preload`` an install saved back over a damaged, empty or missing one.
@@ -323,6 +324,7 @@ def build_worker_script(
     nonce: str,
     companions: dict[str, dict[str, object]] | None = None,
     inert: bool = False,
+    worker_only: bool = False,
 ) -> bytes:
     """Build the bounded `/bin/sh` worker for ILCE-6400 FW 2.00 install/uninstall.
 
@@ -346,6 +348,10 @@ def build_worker_script(
     ``repair-preload`` publishes the staged bytes and touches nothing else. It alone takes a live
     preload that is missing: then the PC stages no original, and the file must still be missing. It
     needs only ``/etc`` mounted, so damage elsewhere does not stop the repair.
+
+    ``worker_only`` (an inert install) replaces the installed script and nothing else, and its script holds no
+    code that writes the marker, ``/etc``, the hook or the reader. All of them must already be as an inert
+    install of the same build leaves them.
     """
     if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("Worker nonce must be 32 lowercase hex characters")
@@ -353,6 +359,8 @@ def build_worker_script(
         raise ValueError(f"Unsupported worker mode: {mode!r}")
     if inert and mode != "install":
         raise ValueError("inert applies only to the install worker")
+    if worker_only and not inert:
+        raise ValueError("worker_only applies only to the inert install worker")
 
     if mode == "repair-preload":
         setting_mount = folder_checks = ""
@@ -403,15 +411,17 @@ fail() {{
 if [ -z "${{MLV2_TEST_SKIP_MOUNT_CHECK:-}}" ]; then
     run_bb grep -q ' /etc vfat rw[, ]' /proc/mounts || fail "etc_not_mounted_rw"{setting_mount}
 fi{folder_checks}
-
+"""
+    marker_writer = """
 # The hook stays inert while this marker exists (sd_boot_hook.c: access F_OK).
-publish_marker() {{
+publish_marker() {
     echo 1 > "$MARKER.$new" || fail "marker_write_failed"
     run_bb mv -f "$MARKER.$new" "$MARKER" || fail "marker_mv_failed"
     [ -f "$MARKER" ] || fail "marker_verify_failed"
     run_bb sync || fail "marker_sync_failed"
-}}
-
+}
+"""
+    preload_checks = f"""
 # The original the PC read and the exact bytes to publish, both staged by the PC.
 preload_original="$STAGE_DIR/preload_original"
 preload_expected="$STAGE_DIR/preload_expected"
@@ -430,9 +440,10 @@ check_preload_inputs() {{
     run_bb grep -q '^{DEBUGGER_PRELOAD_ENTRY.replace(".", "[.]")}$' "$preload_expected" || fail "expected_preload_lacks_debugger"
     live_is_original || fail "preload_is_not_the_original"
 }}
-
+"""
+    preload_writer = """
 # The live file is replaced only by a rename of a candidate that was compared and synced.
-publish_preload() {{
+publish_preload() {
     if ! same_bytes "$preload_original" "$preload_expected"; then
         run_bb cp -f "$preload_expected" "$preload_new" || fail "preload_candidate_write_failed"
         same_bytes "$preload_expected" "$preload_new" || fail "preload_candidate_mismatch"
@@ -442,7 +453,18 @@ publish_preload() {{
     fi
     same_bytes "$preload_expected" "$preload" || fail "verify_preload_failed"
     run_bb sync || fail "preload_sync_failed"
-}}
+}
+"""
+    digest_check = """
+verify_digest() {
+    expected=$1; path=$2
+    if [ "${#expected}" -eq 40 ]; then
+        actual=$(run_bb sha1sum "$path" 2>/dev/null | run_bb cut -d' ' -f1) || return 1
+    else
+        actual=$(run_bb sha256sum "$path" 2>/dev/null | run_bb cut -d' ' -f1) || return 1
+    fi
+    [ "$actual" = "$expected" ]
+}
 """
     if mode == "install":
         if companions is None:
@@ -460,17 +482,7 @@ publish_preload() {{
                 '[ ! -e "$MARKER" ] || fail "marker_still_present"\n'
                 'run_bb sync || fail "marker_sync_failed"'
             )
-        body = f"""
-verify_digest() {{
-    expected=$1; path=$2
-    if [ "${{#expected}}" -eq 40 ]; then
-        actual=$(run_bb sha1sum "$path" 2>/dev/null | run_bb cut -d' ' -f1) || return 1
-    else
-        actual=$(run_bb sha256sum "$path" 2>/dev/null | run_bb cut -d' ' -f1) || return 1
-    fi
-    [ "$actual" = "$expected" ]
-}}
-stage_hook="$STAGE_DIR/hook"
+        body = f"""{digest_check}stage_hook="$STAGE_DIR/hook"
 stage_sh="$STAGE_DIR/sh"
 stage_read="$STAGE_DIR/read"
 
@@ -504,6 +516,34 @@ publish_preload
 {marker_tail}
 finish "{DONE_TAG}:{nonce}:{done_word}"
 """
+        if worker_only:
+            body = f"""{digest_check}
+script="$SETTING_ROOT/{SCRIPT_NAME}"
+stock_bak="$ETC_ROOT/ld.so.preload.stock_bak"
+drop() {{ run_bb rm -f "$script.$new"; fail "$1"; }}
+# Everything but the script is as an inert install of this build leaves it. A failed read is a difference.
+unchanged() {{
+    [ -f "$MARKER" ] || drop "marker_missing_$1"
+    same_bytes "$preload_expected" "$preload" || drop "preload_not_expected_$1"
+    [ -s "$stock_bak" ] && run_bb cat "$stock_bak" >/dev/null || drop "stock_bak_missing_or_unreadable_$1"
+    verify_digest '{h_sha}' "$SETTING_ROOT/{HOOK_NAME}" || drop "hook_not_the_builds_$1"
+    verify_digest '{r_sha}' "$SETTING_ROOT/{READER_NAME}" || drop "reader_not_the_builds_$1"
+}}
+verify_digest '{s_sha}' "$STAGE_DIR/sh" || fail "stage_sh_sha"
+[ -f "$script" ] || fail "no_installed_script"
+check_preload_inputs
+unchanged before
+run_bb cp -f "$STAGE_DIR/sh" "$script.$new" || drop "cp_failed"
+run_bb chmod 755 "$script.$new" || drop "chmod_failed"
+run_bb sync || drop "new_script_sync_failed"
+verify_digest '{s_sha}' "$script.$new" || drop "verify_new_script"
+unchanged before_rename
+run_bb mv -f "$script.$new" "$script" || drop "mv_failed"
+run_bb sync || fail "script_sync_failed"
+verify_digest '{s_sha}' "$script" || fail "verify_final_script"
+unchanged after
+finish "{DONE_TAG}:{nonce}:{done_word}"
+"""
     elif mode == "repair-preload":
         body = f"""
 check_preload_inputs
@@ -533,7 +573,11 @@ run_bb rm -f "$MARKER" || fail "marker_rm_failed"
 run_bb sync || fail "marker_sync_failed"
 finish "{DONE_TAG}:{nonce}:UNINSTALLED"
 """
-    encoded = (common_head + body).encode("ascii")
+    if worker_only:
+        marker_writer = preload_writer = ""
+    encoded = (
+        common_head + marker_writer + preload_checks + preload_writer + body
+    ).encode("ascii")
     if len(encoded) > MAX_CONTROL_UPLOAD:
         raise ValueError("Generated worker script exceeds single-packet Jiritsu limit")
     return encoded
@@ -1321,8 +1365,12 @@ def run_install(
     receipt: dict[str, object],
     uploads: list[tuple[Path, str]],
     inert: bool,
+    worker_only: bool = False,
 ) -> dict[str, object]:
-    """Install (or ``inert`` install) over the debugger; every result is read back before success."""
+    """Install (or ``inert`` install) over the debugger; every result is read back before success.
+
+    ``worker_only`` wants the live preload to be the debugger's line and this installer's, byte for byte.
+    """
     camera, run_before, before = read_live_state(session)
     backed_up = cast("dict[str, object]", receipt["camera"])
     if camera["identity"] != backed_up.get("identity"):
@@ -1337,6 +1385,14 @@ def run_install(
     if before is None or problems:
         raise Refused("; ".join(problems))
     expected_preload = preload_with_entry(before)
+    if worker_only:
+        expected_preload = preload_with_entry(
+            DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"
+        )
+        if before != expected_preload:
+            raise Refused(
+                f"{PRELOAD_PATH} reads {before!r}, not {expected_preload!r}; --worker-only never changes it"
+            )
 
     _stage_and_launch(
         session,
@@ -1377,7 +1433,8 @@ def run_install(
     if mismatches:
         raise RunFailed("read-back mismatch: " + "; ".join(mismatches))
     return {
-        "status": "installed_inert" if inert else "installed",
+        "status": ("worker_" if worker_only else "")
+        + ("installed_inert" if inert else "installed"),
         "nonce": nonce,
         "camera": camera,
         "files": {
@@ -1563,6 +1620,8 @@ def run_debugger_mode(
         return refuse("--debugger-cmd is empty")
     if args.inert and mode != "install":
         return refuse("--inert applies only to --mode install")
+    if args.worker_only and not args.inert:
+        return refuse("--worker-only applies only to --mode install --inert")
     if (args.preload_copy or args.preload_sha256) and mode != "repair-preload":
         return refuse(
             "--preload-copy and --preload-sha256 apply only to --mode repair-preload"
@@ -1621,9 +1680,14 @@ def run_debugger_mode(
                     "dict[str, dict[str, object]]", build_info["companions"]
                 )
                 worker = build_worker_script(
-                    mode="install", nonce=nonce, companions=companions, inert=args.inert
+                    mode="install",
+                    nonce=nonce,
+                    companions=companions,
+                    inert=args.inert,
+                    worker_only=args.worker_only,
                 )
-                for key in ("hook", "sh", "read"):
+                keys = ("sh",) if args.worker_only else ("hook", "sh", "read")
+                for key in keys:
                     data = Path(str(companions[key]["path"])).read_bytes()
                     if sha256_bytes(data) != companions[key]["sha256"]:
                         raise Refused(
@@ -1640,8 +1704,14 @@ def run_debugger_mode(
                     f"gains the line {PRELOAD_ENTRY}; every other byte stays, {DEBUGGER_PRELOAD_ENTRY} included; "
                     f"{STOCK_BAK_PATH} is never removed"
                 )
+                if args.worker_only:
+                    state = "required and never written"
+                    preload_change = (
+                        f"must hold {DEBUGGER_PRELOAD_ENTRY} and {PRELOAD_ENTRY} already, {STOCK_BAK_PATH} must exist, "
+                        "and the installed hook and reader must be this build's; none of them is ever written"
+                    )
                 plan = [
-                    f"PLAN {'inert ' if args.inert else ''}install over the USB debugger, nonce {nonce}",
+                    f"PLAN {'worker-only ' if args.worker_only else ''}{'inert ' if args.inert else ''}install over the USB debugger, nonce {nonce}",
                     f"  backup receipt: {args.backup_receipt} (sha256 {receipt.get('sha256')})",
                     (
                         "  read first: debugger info and /version.txt must match the receipt; "
@@ -1649,7 +1719,7 @@ def run_debugger_mode(
                     ),
                     stage_line,
                 ]
-                for (local, remote, data), key in zip(staged, ("hook", "sh", "read")):
+                for (local, remote, data), key in zip(staged, keys):
                     plan.append(_file_line(key, local, remote, data))
                     plan.append(f"    installed as {COMPANION_DESTS[key]}")
             elif mode == "repair-preload":
@@ -1767,6 +1837,7 @@ def run_debugger_mode(
                         receipt=receipt,
                         uploads=uploads,
                         inert=args.inert,
+                        worker_only=args.worker_only,
                     )
                 elif mode == "repair-preload":
                     result = run_repair_preload(
@@ -1811,7 +1882,14 @@ def run_debugger_mode(
                 warn_unknown()
             state_lines: list[str] = []
             if mode != "backup-etc" and session is not None:
-                if session.launch_begun:
+                if session.launch_begun and args.worker_only:
+                    print(
+                        f"{mode}: --worker-only writes {COMPANION_DESTS['sh']} and nothing else. Leave the camera on "
+                        "and run the same command again until it exits 0; do not use --mode uninstall for this, "
+                        "because it writes /etc.",
+                        file=sys.stderr,
+                    )
+                elif session.launch_begun:
                     print(
                         f"{mode}: before any restart or battery change, run --mode uninstall until it exits 0, with "
                         "--mode repair-preload before it if it asks for that. Matching files are not enough.",
@@ -1905,6 +1983,12 @@ def main(
     )
     parser.add_argument(
         "--inert", action="store_true", help="install: keep /setting/disable_sd_boot."
+    )
+    parser.add_argument(
+        "--worker-only",
+        action="store_true",
+        help="install --inert: replace /setting/mlv2_sd_boot.sh alone. Refused unless the marker, the preload, its "
+        "stock backup, the hook and the reader are as an inert install of this build leaves them.",
     )
     parser.add_argument(
         "--yes",

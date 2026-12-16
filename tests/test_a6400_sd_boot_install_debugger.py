@@ -666,6 +666,57 @@ class InstallOverDebuggerTests(DebuggerTestCase):
             LAUNCHER_LINE + b"\n\n" + OUR_LINE + b"\n",
         )
 
+    def test_worker_only_replaces_the_script_alone(self) -> None:
+        receipt = self.take_backup()
+        rc, _, err = self.run_main(self.install_argv(receipt, "--inert", "--yes"))
+        self.assertEqual(rc, 0, err)
+        root = self.camera.root
+        script = root / "setting/mlv2_sd_boot.sh"
+        script.write_bytes(b"#!/bin/sh\n# an earlier worker\n")
+        before = {**setting_files(root), **self.etc_files()}
+        self.camera.calls.clear()
+        rc, out, err = self.run_main(
+            self.install_argv(receipt, "--inert", "--worker-only", "--yes")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn('"worker_installed_inert"', out)
+        after = {**setting_files(root), **self.etc_files()}
+        changed = {
+            name for name in before | after if before.get(name) != after.get(name)
+        }
+        self.assertEqual(len(changed), 1, changed)
+        self.assertEqual(script.read_bytes(), self.companion_bytes()["sh"])
+        pushed = {str(call[1]).rsplit("/", 1)[1] for call in self.camera.ops("push")}
+        self.assertEqual(
+            pushed, {"sh", "worker.sh", "preload_original", "preload_expected"}
+        )
+
+    def etc_files(self) -> dict[str, bytes]:
+        etc = self.camera.root / "etc"
+        return {f"etc/{path.name}": path.read_bytes() for path in etc.iterdir()}
+
+    def test_worker_only_is_refused_for_another_preload_or_a_plain_install(
+        self,
+    ) -> None:
+        receipt = self.take_backup()
+        for preload in (
+            LAUNCHER_LINE + b"\n",
+            LAUNCHER_LINE + b"\n" + OUR_LINE,
+            OUR_LINE + b"\n" + LAUNCHER_LINE + b"\n",
+        ):
+            with self.subTest(preload=preload):
+                (self.camera.root / "etc/ld.so.preload").write_bytes(preload)
+                self.camera.calls.clear()
+                rc, _, err = self.run_main(
+                    self.install_argv(receipt, "--inert", "--worker-only", "--yes")
+                )
+                self.assertEqual(rc, inst6400.RC_REFUSED, err)
+                self.assertIn("--worker-only never changes it", err)
+                self.assertEqual(self.camera.ops("exec"), [])
+        self.camera.calls.clear()
+        rc, _, err = self.run_main(self.install_argv(receipt, "--worker-only", "--yes"))
+        self.assertEqual((rc, self.camera.calls), (inst6400.RC_REFUSED, []), err)
+
     def test_install_without_or_with_a_mismatched_receipt_is_refused_before_any_transport_call(
         self,
     ) -> None:
@@ -2237,6 +2288,99 @@ class WorkerHostTests(unittest.TestCase):
             (root / "etc/ld.so.preload").read_bytes(),
             LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
         )
+
+    def worker_only_tree(self) -> Path:
+        """A finished inert install with another worker in place, and its marker."""
+        root = self.tree(
+            LAUNCHER_LINE + b"\n" + OUR_LINE + b"\n",
+            stock_bak=LAUNCHER_LINE + b"\n",
+            installed=True,
+        )
+        (root / "setting/disable_sd_boot").write_bytes(b"1\n")
+        (root / "setting/mlv2_sd_boot.sh").write_bytes(b"old worker\n")
+        return root
+
+    @staticmethod
+    def flash(root: Path) -> dict[str, bytes]:
+        return {
+            f"{sub}/{path.name}": path.read_bytes()
+            for sub in ("setting", "etc")
+            for path in (root / sub).iterdir()
+        }
+
+    def worker_only_script(self) -> bytes:
+        return inst6400.build_worker_script(
+            mode="install",
+            nonce=self.NONCE,
+            companions=self.companions,
+            inert=True,
+            worker_only=True,
+        )
+
+    def test_worker_only_holds_no_other_writer_and_no_failure_succeeds(self) -> None:
+        script = self.worker_only_script()
+        for writer in (b"publish_marker", b"publish_preload", b"install_one"):
+            self.assertNotIn(writer, script)
+        name = "setting/mlv2_sd_boot.sh"
+        temporary = f"{name}.sdboot_{self.NONCE}.new"
+        _, _, log = self.run_worker(script, self.worker_only_tree())
+        self.assertEqual(
+            [
+                line.split()[1]
+                for line in log.splitlines()
+                if "/tmp_bt/" not in line.split()[-1]
+            ],
+            ["sync", "chmod", "sync", "mv", "sync"],
+        )
+        results = self.sweep(script, self.worker_only_tree)
+        self.assertGreater(len(results), 6)
+        good = self.companion_data()["sh"]
+        for fail_at, root, done in results:
+            with self.subTest(fail_at=fail_at):
+                clean = fail_at == results[-1][0]
+                want = f"__A6400_SDBOOT_DONE__:{self.NONCE}:INSTALLED_INERT\n"
+                self.assertEqual(done == want.encode(), clean, done)
+                flash = self.flash(root)
+                flash.pop(temporary, None)
+                old = self.flash(self.worker_only_tree())
+                self.assertIn(flash.pop(name), (good, old.pop(name)))
+                self.assertEqual(flash, old)
+        self.assertEqual((results[-1][1] / name).read_bytes(), good)
+
+    def test_worker_only_refuses_each_mismatch_before_any_change(self) -> None:
+        script = self.worker_only_script()
+        cases = {
+            "marker_missing_before": ("setting/disable_sd_boot", None),
+            "stock_bak_missing_or_unreadable_before": (
+                "etc/ld.so.preload.stock_bak",
+                None,
+            ),
+            "hook_not_the_builds_before": ("setting/mlv2_sd_boot_hook.so", b"x"),
+            "reader_not_the_builds_before": ("setting/mlv2_card_read.elf", None),
+            "no_installed_script": ("setting/mlv2_sd_boot.sh", None),
+            "preload_is_not_the_original": ("etc/ld.so.preload", LAUNCHER_LINE),
+        }
+        for why, (name, content) in cases.items():
+            with self.subTest(why):
+                root = self.worker_only_tree()
+                self.stage_preload(script, root)
+                if content is None:
+                    (root / name).unlink()
+                else:
+                    (root / name).write_bytes(content)
+                before = self.flash(root)
+                _, done, _ = self.run_worker(script, root, stage_preload=False)
+                self.assertEqual(
+                    done, f"__A6400_SDBOOT_FAIL__:{self.NONCE}:{why}\n".encode()
+                )
+                self.assertEqual(self.flash(root), before)
+        # cmp also fails when it cannot read a file.
+        for at in (1, 2):
+            root = self.worker_only_tree()
+            before = self.flash(root)
+            _, done, _ = self.run_worker(script, root, FI_CMP_FAIL_AT=str(at))
+            self.assertTrue((done or b"").startswith(b"__A6400_SDBOOT_FAIL__:"))
+            self.assertEqual(self.flash(root), before)
 
     def test_plain_install_removes_the_marker_only_last_and_no_failure_succeeds(
         self,

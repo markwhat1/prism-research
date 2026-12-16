@@ -9,7 +9,7 @@ One run builds the joint package, checks that it unpacks within the camera's 1 M
 ``nflasha2.img`` (vfat ``/setting``) and ``nflasha10.img``
 (vfat ``/etc``) with ``7z``, and takes the trees through the camera test: ``backup-etc``, the backup
 receipt gate, three installs whose worker is killed or comes late (each on its own copy of the trees), an
-inert install, marker removal, starts without and with the card, the two-strike stop
+inert install, a worker-only install and back (on a copy), marker removal, starts without and with the card, the two-strike stop
 and its supervised reset, the strike clear, log rotation, the repair of an empty, a missing and a nearly
 right ``/etc/ld.so.preload`` (each on its own copy of the trees), an install and an uninstall while the USB
 debugger could not start again (also on a copy) and uninstall. It then runs the WiFiSync
@@ -762,6 +762,11 @@ class Rehearsal:
                 self.inert,
             ),
             Step(
+                "worker-only",
+                "A worker-only install changes the script alone, and back",
+                self.worker_only,
+            ),
+            Step(
                 "marker-removal",
                 "The hook model launches once the marker is removed",
                 self.arm,
@@ -1371,6 +1376,50 @@ class Rehearsal:
             "the hook model launches despite the marker",
         )
         return ["hook model: no launch while /setting/disable_sd_boot exists"]
+
+    def worker_only(self) -> list[str]:
+        camera = self.run_dir / "camera-worker-only"
+        shutil.copytree(self.camera, camera)
+        before = camera_trees(camera)
+        other = self.run_dir / "build-other-worker"
+        for name in ("card", "companion"):
+            shutil.copytree(self.build_dir / name, other / name)
+        shutil.copy2(self.build_dir / "build.json", other)
+        script = other / "companion" / installer.SCRIPT_NAME
+        script.write_bytes(script.read_bytes() + b"# another worker\n")
+
+        def install(build: Path, out_name: str) -> tuple[int, str]:
+            args = self.install_args(out_name)
+            args[args.index("--build") + 1] = str(build)
+            return self.installer(camera, *args, "--worker-only")
+
+        rc, text = install(other, "worker-only")
+        expect(
+            rc == 0 and '"worker_installed_inert"' in text,
+            f"the worker-only install exited {rc}: {text[-900:]}",
+        )
+        self.expect_closed(camera, text)
+        self.expect_trees(camera, before, {installer.SCRIPT_NAME}, set())
+        installed = camera / "setting" / installer.SCRIPT_NAME
+        expect(
+            sha256_file(installed) == sha256_file(script),
+            "the other worker is not the installed one",
+        )
+        rc, text = install(self.build_dir, "worker-only-back")
+        expect(rc == 0, f"putting the worker back exited {rc}: {text[-900:]}")
+        self.expect_trees(camera, before, set(), set())
+        marker = camera / "setting/disable_sd_boot"
+        marker.unlink()
+        armed = camera_trees(camera)
+        rc, text = install(other, "worker-only-armed")
+        expect(
+            rc == installer.RC_FAILED and "marker_missing_before" in text,
+            f"a worker-only install without the marker exited {rc}: {text[-900:]}",
+        )
+        self.expect_trees(camera, armed, set(), set())
+        return [
+            "only mlv2_sd_boot.sh changed, the second install put it back, and nothing changed without the marker"
+        ]
 
     def arm(self) -> list[str]:
         self.exec(MARKER_REMOVE_COMMAND, "MARKER_REMOVED")
