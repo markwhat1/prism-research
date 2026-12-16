@@ -685,10 +685,39 @@ class InstallOverDebuggerTests(DebuggerTestCase):
             name for name in before | after if before.get(name) != after.get(name)
         }
         self.assertEqual(len(changed), 1, changed)
-        self.assertEqual(script.read_bytes(), self.companion_bytes()["sh"])
+        self.assertEqual(
+            script.read_bytes(),
+            (self.build / "companion/mlv2_sd_boot.sh").read_bytes(),
+        )
         pushed = {str(call[1]).rsplit("/", 1)[1] for call in self.camera.ops("push")}
         self.assertEqual(
             pushed, {"sh", "worker.sh", "preload_original", "preload_expected"}
+        )
+
+    def test_worker_only_that_cannot_copy_exits_3_with_the_reason(self) -> None:
+        receipt = self.take_backup()
+        rc, _, err = self.run_main(self.install_argv(receipt, "--inert", "--yes"))
+        self.assertEqual(rc, 0, err)
+
+        def full(worker: str, nonce: str) -> None:
+            path = self.camera.cam(worker)
+            text = path.read_text(encoding="ascii")
+            self.assertEqual(text.count('run_bb cp -f "$STAGE_DIR/sh"'), 1)
+            path.write_text(
+                text.replace('run_bb cp -f "$STAGE_DIR/sh"', "false"), encoding="ascii"
+            )
+            self.camera.run_worker(worker, nonce)
+
+        self.camera.on_launch = full
+        before = {**setting_files(self.camera.root), **self.etc_files()}
+        rc, _, err = self.run_main(
+            self.install_argv(receipt, "--inert", "--worker-only", "--yes")
+        )
+        self.assertEqual(rc, inst6400.RC_FAILED, err)
+        self.assertIn("the worker stopped and reported cp_failed", err)
+        self.assertIn("do not use --mode uninstall", err)
+        self.assertEqual(
+            {**setting_files(self.camera.root), **self.etc_files()}, before
         )
 
     def etc_files(self) -> dict[str, bytes]:
@@ -2097,6 +2126,10 @@ class WorkerHostTests(unittest.TestCase):
             'if [ -n "${FI_SHORT_CP:-}" ]; then case "$3" in */etc/*)\n'
             f'    {shutil.which("head", path=SYSTEM_BIN_PATH)} -c -1 "$2" > "$3"; exit 0;;\n'
             "esac; fi\n"
+            # The same for a copy into /setting, with the exit code of FI_SHORT_SETTING.
+            'if [ -n "${FI_SHORT_SETTING:-}" ]; then case "$3" in */setting/*)\n'
+            f'    {shutil.which("head", path=SYSTEM_BIN_PATH)} -c -1 "$2" > "$3"; exit "$FI_SHORT_SETTING";;\n'
+            "esac; fi\n"
         )
         for name in MUTATORS:
             # The system binary itself: a shell's PATH may start with a wrapper (an rm guard) that
@@ -2330,7 +2363,7 @@ class WorkerHostTests(unittest.TestCase):
                 for line in log.splitlines()
                 if "/tmp_bt/" not in line.split()[-1]
             ],
-            ["sync", "chmod", "sync", "mv", "sync"],
+            ["sync", "cp", "chmod", "sync", "mv", "sync"],
         )
         results = self.sweep(script, self.worker_only_tree)
         self.assertGreater(len(results), 6)
@@ -2341,11 +2374,27 @@ class WorkerHostTests(unittest.TestCase):
                 want = f"__A6400_SDBOOT_DONE__:{self.NONCE}:INSTALLED_INERT\n"
                 self.assertEqual(done == want.encode(), clean, done)
                 flash = self.flash(root)
-                flash.pop(temporary, None)
+                self.assertNotIn(temporary, flash)
                 old = self.flash(self.worker_only_tree())
                 self.assertIn(flash.pop(name), (good, old.pop(name)))
                 self.assertEqual(flash, old)
         self.assertEqual((results[-1][1] / name).read_bytes(), good)
+
+    def test_worker_only_on_a_full_volume_keeps_the_script_and_leaves_nothing(
+        self,
+    ) -> None:
+        """Why no separate space check is needed: a failed or short copy ends before the rename."""
+        script = self.worker_only_script()
+        for code, why in (("1", "cp_failed"), ("0", "verify_new_script")):
+            with self.subTest(why):
+                root = self.worker_only_tree()
+                before = self.flash(root)
+                _, done, log = self.run_worker(script, root, FI_SHORT_SETTING=code)
+                self.assertEqual(
+                    done, f"__A6400_SDBOOT_FAIL__:{self.NONCE}:{why}\n".encode()
+                )
+                self.assertEqual(self.flash(root), before)
+                self.assertNotRegex(log, r"mv -f \S*/setting/")
 
     def test_worker_only_refuses_each_mismatch_before_any_change(self) -> None:
         script = self.worker_only_script()

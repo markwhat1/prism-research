@@ -46,9 +46,9 @@ THREADS = (
     (345, "kw/0:1", "0"),
 )
 THREAD_LINES = [
-    "321 S 50 20 futex_wait_queue_me 400 fffffffe7ffbfeff im.elf",
-    "330 S 50 20 osal_msg_receive 400 fffffffe7ffbfeff App (main) x",
-    "345 S 50 20 0 400 fffffffe7ffbfeff kw/0:1",
+    "321 S 50 20 1500 futex_wait_queue_me 0 400 fffffffe7ffbfeff im.elf",
+    "330 S 50 20 1500 osal_msg_receive 0 400 fffffffe7ffbfeff App (main) x",
+    "345 S 50 20 1500 0 0 400 fffffffe7ffbfeff kw/0:1",
 ]
 PLAN = BootPlan(
     im_threads=THREADS,
@@ -56,6 +56,13 @@ PLAN = BootPlan(
     guard_installs=(GUARD_STOP_ONLY,),
     kernel_log="<6>[   30.1] one\n<6>[   31.2] two\n",
 )
+
+
+def stop_rig(root: Path) -> SdBootRig:
+    """A rig with the diagnostic worker and the strike file that a test start needs."""
+    rig = SdBootRig(root, worker=STOP_ONLY)
+    rig.strikes_path.write_text("0\n", encoding="ascii")
+    return rig
 
 
 def _many(count: int, wchan: str) -> tuple[tuple[int, str, str], ...]:
@@ -66,7 +73,7 @@ class StopOnlyWorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.rig = SdBootRig(Path(tmp.name), worker=STOP_ONLY)
+        self.rig = stop_rig(Path(tmp.name))
         self.record = self.rig.setting / RECORD
 
     def sections(self) -> dict[str, list[str]]:
@@ -74,7 +81,8 @@ class StopOnlyWorkerTests(unittest.TestCase):
         out: dict[str, list[str]] = {}
         for line in self.record.read_text(encoding="ascii").splitlines():
             m = re.match(
-                r"(MLV2_STOP_ONLY|GUARD|SAMPLE \w+|KERNEL|SKIPPED \w+|DONE)\b", line
+                r"(MLV2_STOP_ONLY|GUARD|SAMPLE \w+|KERNEL|SKIPPED \w+|DONE|FAILED)\b",
+                line,
             )
             if m:
                 key = m.group(1)
@@ -131,7 +139,12 @@ class StopOnlyWorkerTests(unittest.TestCase):
         )
         self.assertEqual(
             sec["MLV2_STOP_ONLY"],
-            [f"MLV2_STOP_ONLY 1 boot={boot.boot_id} up_worker=20.00 up_header=20.00"],
+            [
+                (
+                    f"MLV2_STOP_ONLY 1 boot={boot.boot_id} pid=321 start=1500 "
+                    "up_worker=20.00 up_header=20.00"
+                )
+            ],
         )
         self.assertEqual(
             sec["GUARD"],
@@ -188,7 +201,7 @@ class StopOnlyWorkerTests(unittest.TestCase):
     def test_cap_drops_the_5_s_sample_and_keeps_the_others_whole(self) -> None:
         self.rig.boot(
             PLAN,
-            im_threads=_many(220, "a_kernel_function_name_of_41_characters__"),
+            im_threads=_many(200, "a_kernel_function_name_of_41_characters__"),
             kernel_log=("k" * 79 + "\n") * 2000,
         )
         sec = self.sections()
@@ -196,7 +209,7 @@ class StopOnlyWorkerTests(unittest.TestCase):
         self.assertIn("SKIPPED 5", sec)
         self.assertNotIn("SAMPLE 5", sec)
         for label in ("baseline", "30", "90"):
-            self.assertEqual(len(sec[f"SAMPLE {label}"]), 222)
+            self.assertEqual(len(sec[f"SAMPLE {label}"]), 202)
         self.assertIn("DONE", sec)
 
     def test_far_too_many_threads_never_pass_the_cap(self) -> None:
@@ -205,31 +218,113 @@ class StopOnlyWorkerTests(unittest.TestCase):
             im_threads=_many(500, "a_kernel_function_name_of_41_characters__"),
             kernel_log=("k" * 79 + "\n") * 2000,
         )
-        self.assertEqual(boot.rc, 0)
         self.assertLessEqual(self.record.stat().st_size, CAP)
-        self.assertIn("DONE", self.sections())
+        self.assert_failed_recording(boot, self.rig)
+        sec = self.sections()
+        self.assertIn("SKIPPED 90", sec)
+        self.assertIn("FAILED", sec)
 
     def test_low_space_ends_before_the_strike_and_the_stop(self) -> None:
-        boot = self.rig.boot(PLAN, fail=((0, "dd if=/dev/zero of=*"),))
-        self.assertEqual(boot.rc, 0)
-        self.assertEqual((boot.guard_calls, boot.reader_calls), ((), ()))
+        # The guard's check finds it (exit 6); the worker writes nothing to find out.
+        boot = self.rig.boot(
+            PLAN, guard_check_rc=6, guard_check_output="SPACE setting_kib=100"
+        )
+        self.assertEqual(boot.rc, 6)
+        self.assertFalse(boot.installed)
         self.assertEqual(
             self.rig.log_lines(), [f"{boot.boot_id} MLV2_SD_RECORD_NO_SPACE"]
         )
         self.assertEqual(boot.setting_changes, {BOOT_LOG})
 
-    def test_space_check_comes_first_and_leaves_nothing(self) -> None:
-        calls = self.rig.boot(PLAN).busybox_calls
-        space = f"{self.record}.tmp"
-        dd = calls.index(("dd", "if=/dev/zero", f"of={space}", "bs=1024", "count=128"))
-        self.assertEqual(calls[dd + 1], ("rm", "-f", space))
-        self.assertFalse(Path(space).exists())
-        self.assertLess(
-            dd,
-            next(
-                i for i, c in enumerate(calls) if c[-1] == str(self.rig.bin / "reader")
-            ),
+    def assert_failed_recording(self, boot: BootResult, rig: SdBootRig) -> None:
+        self.assertNotEqual(boot.rc, 0)
+        words = [line.split(" ")[1] for line in rig.log_lines()]
+        self.assertEqual(words.count("MLV2_SD_RECORD_FAILED"), 1, words)
+        self.assertNotIn("MLV2_SD_RECORD_DONE", words)
+        self.assertNotRegex(
+            (rig.setting / RECORD).read_text(encoding="ascii"), r"(?m)^DONE"
         )
+
+    def test_a_failed_sync_is_never_done_but_later_samples_are_kept(self) -> None:
+        # The strike's sync passes; the parts' syncs are the next seven.
+        for skip in range(1, 8):
+            with self.subTest(skip=skip), tempfile.TemporaryDirectory() as tmp:
+                rig = stop_rig(Path(tmp))
+                boot = rig.boot(PLAN, fail=((skip, "sync"),))
+                text = (rig.setting / RECORD).read_text(encoding="ascii")
+                for label in ("GUARD rc=0", "SAMPLE baseline", "SAMPLE 90", "KERNEL"):
+                    self.assertIn(label, text)
+                words = [line.split(" ")[1] for line in rig.log_lines()]
+                self.assertEqual(words.count("MLV2_SD_RECORD_FAILED"), 1, words)
+                self.assertNotIn("MLV2_SD_RECORD_DONE", words)
+                self.assertNotEqual(boot.rc, 0)
+                if skip < 7:
+                    self.assertIn("\nFAILED up=", text)
+
+    def test_a_failed_append_is_never_done(self) -> None:
+        for skip in range(6):
+            with self.subTest(skip=skip), tempfile.TemporaryDirectory() as tmp:
+                rig = stop_rig(Path(tmp))
+                boot = rig.boot(PLAN, fail=((skip, "cat part"),))
+                self.assert_failed_recording(boot, rig)
+                self.assertEqual(
+                    len([c for c in boot.busybox_calls if c == ("cat", "part")]), 7
+                )
+
+    def test_an_empty_capture_after_the_stop_is_never_done(self) -> None:
+        for skip in (1, 2, 3):
+            with self.subTest(skip=skip), tempfile.TemporaryDirectory() as tmp:
+                rig = stop_rig(Path(tmp))
+                boot = rig.boot(PLAN, fail=((skip, "grep -h *"),))
+                self.assert_failed_recording(boot, rig)
+                text = (rig.setting / RECORD).read_text(encoding="ascii")
+                self.assertIn("SAMPLE 90", text)
+                self.assertEqual(text.count("END threads=3"), skip)
+
+    def test_an_empty_baseline_means_no_stop(self) -> None:
+        boot = self.rig.boot(PLAN, fail=((0, "grep -h *"),))
+        self.assertEqual(boot.rc, 1)
+        self.assertFalse(boot.installed)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(
+            self.rig.log_lines(), [f"{boot.boot_id} MLV2_SD_RECORD_FAILED"]
+        )
+
+    def test_missing_guard_text_is_never_done(self) -> None:
+        boot = self.rig.boot(PLAN, fail=((0, "tail -n +*"),))
+        self.assert_failed_recording(boot, self.rig)
+        self.assertIn("SAMPLE 90", self.sections())
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = stop_rig(Path(tmp))
+            boot = rig.boot(PLAN, guard_installs=("FREEZE threads=173",))
+            self.assert_failed_recording(boot, rig)
+
+    def test_a_lost_strike_file_or_an_empty_record_before_the_guard_means_no_stop(
+        self,
+    ) -> None:
+        for what in (f'rm -f "{STRIKES}"', f': > "{STRIKES}"', f': > "{RECORD}"'):
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
+                rig = stop_rig(Path(tmp))
+                # The card check right before the guard does the damage.
+                reader = rig.bin / "reader"
+                text = reader.read_text(encoding="ascii")
+                call = 'record reader "$@"\n'
+                self.assertEqual(text.count(call), 1)
+                damage = what.replace('"', f'"{rig.setting}/', 1)
+                reader.write_text(
+                    text.replace(
+                        call,
+                        f'{call}if [ "$(wc -l < "$ctl/reader.calls")" -eq 3 ]; then {damage}; fi\n',
+                    ),
+                    encoding="ascii",
+                )
+                boot = rig.boot(PLAN)
+                self.assertEqual(len(boot.reader_calls), 3)
+                self.assertEqual(boot.rc, 1)
+                self.assertFalse(boot.installed)
+                self.assertEqual(
+                    rig.log_lines(), [f"{boot.boot_id} MLV2_SD_RECORD_FAILED"]
+                )
 
     def test_second_start_neither_stops_again_nor_touches_the_record(self) -> None:
         self.rig.boot(PLAN)
@@ -272,26 +367,35 @@ class StopOnlyWorkerTests(unittest.TestCase):
             ("mods move failed", {"fail": ((0, "mv -f *.mod *"),)}),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                rig = SdBootRig(Path(tmp), worker=STOP_ONLY)
+                rig = stop_rig(Path(tmp))
                 boot = rig.boot(PLAN, **changes)
                 self.assertFalse(boot.installed)
                 self.assertFalse((rig.setting / RECORD).exists())
 
-    def test_two_strikes_stop_before_the_record(self) -> None:
-        self.rig.strikes_path.write_text("2\n", encoding="ascii")
-        boot = self.rig.boot(PLAN)
-        self.assertFalse(boot.installed)
-        self.assertFalse(self.record.exists())
-        self.assertEqual(self.rig.log_lines(), [f"{boot.boot_id} MLV2_SD_STRIKE_STOP"])
+    def test_any_strike_or_no_strike_file_stops_before_the_record(self) -> None:
+        for content in ("1\n", "2\n", "", "x\n", None):
+            with self.subTest(content), tempfile.TemporaryDirectory() as tmp:
+                rig = stop_rig(Path(tmp))
+                if content is None:
+                    rig.strikes_path.unlink()
+                else:
+                    rig.strikes_path.write_text(content, encoding="ascii")
+                boot = rig.boot(PLAN)
+                self.assertFalse(boot.installed)
+                self.assertEqual(boot.setting_changes, {BOOT_LOG})
+                self.assertEqual(
+                    rig.log_lines(), [f"{boot.boot_id} MLV2_SD_STRIKE_STOP"]
+                )
 
     def test_im_elf_gone_or_replaced_is_named(self) -> None:
-        self.rig.boot(PLAN, im_exit_at=40)
+        boot = self.rig.boot(PLAN, im_exit_at=40)
+        self.assert_failed_recording(boot, self.rig)
         sec = self.sections()
         self.assertIn("im=same", sec["SAMPLE 5"][0])
         self.assertEqual(sec["SAMPLE 90"][1:], ["END threads=0 shdpnd=-"])
         self.assertIn("im=gone", sec["SAMPLE 90"][0])
         with tempfile.TemporaryDirectory() as tmp:
-            rig = SdBootRig(Path(tmp), worker=STOP_ONLY)
+            rig = stop_rig(Path(tmp))
             rig.boot(PLAN, im_pid_reused_at=40)
             self.assertIn(
                 "SAMPLE 90 up=111.00 im=changed",
@@ -310,6 +414,7 @@ class StopOnlyWorkerTests(unittest.TestCase):
         for worker in (WORKER, STOP_ONLY):
             with tempfile.TemporaryDirectory() as tmp:
                 rig = SdBootRig(Path(tmp), worker=worker)
+                rig.strikes_path.write_text("0\n", encoding="ascii")
                 calls = rig.boot(plan).busybox_calls
                 end = calls.index(("wc", "-l")) + 1
                 root = str(rig.root)
@@ -333,7 +438,7 @@ class StopOnlyWorkerTests(unittest.TestCase):
             else:
                 self.fail(f"the diagnostic worker lacks {want}")
         extra += rest
-        self.assertEqual([c[0] for c in extra], ["dd", "rm", "grep"])
+        self.assertEqual([c[0] for c in extra], ["grep"])
 
 
 class StopOnlyPackageTests(unittest.TestCase):

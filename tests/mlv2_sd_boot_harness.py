@@ -351,7 +351,7 @@ def proc_status(tid: int, name: str) -> str:
     """The lines of ``/proc/<pid>/task/<tid>/status`` around the signal masks."""
     return (
         f"Name:\t{name}\nState:\tS (sleeping)\nTgid:\t{IM_PID}\nPid:\t{tid}\n"
-        "Threads:\t3\nSigQ:\t0/1500\nSigPnd:\t0000000000000400\n"
+        "TracerPid:\t0\nThreads:\t3\nSigQ:\t0/1500\nSigPnd:\t0000000000000400\n"
         "ShdPnd:\t0000000000000000\nSigBlk:\tfffffffe7ffbfeff\n"
         "SigIgn:\t0000000000001000\nCapBnd:\tffffffffffffffff\n"
     )

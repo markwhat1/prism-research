@@ -31,6 +31,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#ifdef MLV2_SKIP_POKE
+#include <sys/statvfs.h>
+#endif
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -528,6 +531,15 @@ int main(int argc, char **argv) {
     unsigned char v2_sr[16], v2_rf[16], v2_oi[12], v1_sr[16], v1_rf[16], v1_oi[12];
     branches(h[4], h[5], h[6], v2_sr, v2_rf, v2_oi);
 
+#ifdef MLV2_SKIP_POKE
+    /* Diagnostic build only: its worker writes a record of up to 64 KiB, so the check wants twice that free. */
+    if (op == 0) {
+        struct statvfs s;
+        uint64_t space = statvfs("/setting", &s) ? 0 : (uint64_t)s.f_bavail * s.f_frsize;
+        printf("SPACE setting_kib=%u\n", (unsigned)(space >> 10));
+        if (space < 131072u) { printf("MLV2_RESULT=6 space\n"); return 6; }
+    }
+#endif
     int fd = open(proc_path("mem"), O_RDONLY);
     if (fd < 0) { printf("MLV2_RESULT=-10\n"); return 10; }
     int result = 0, changed = 0;

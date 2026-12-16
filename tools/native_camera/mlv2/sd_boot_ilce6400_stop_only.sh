@@ -1,20 +1,18 @@
 #!/bin/sh
 # DIAGNOSTIC worker for ILCE-6400 FW 2.00, markwhat1/a6400-wifi#73. Never ship it.
 #
-# It answers one question: does stopping and resuming every im.elf thread freeze the
-# camera by itself? Up to the guard call it is sd_boot_ilce6400.sh, step for step
-# (tests/test_mlv2_sd_boot_stop_only.py checks that). Its package's guard is built
-# with MLV2_SKIP_POKE: it stops and resumes im.elf and writes nothing. After that
-# call the worker never touches the card, records every im.elf thread at 5, 30 and
-# 90 s, and ends. It never clears its strike.
+# Does stopping and resuming every im.elf thread freeze the camera by itself? Up to the
+# guard call this is sd_boot_ilce6400.sh, step for step (checked by
+# tests/test_mlv2_sd_boot_stop_only.py). Its guard, built with MLV2_SKIP_POKE, stops and
+# resumes im.elf and writes nothing. After that call nothing reads the card: the worker
+# records every im.elf thread at 5, 30 and 90 s and ends. It never clears its strike.
 #
-# One record, one stop: while /setting/mlv2_stop_only.txt exists, a start ends
-# before the strike and the guard. The file never passes 64 KiB. Besides it and its
-# space test (.tmp), /setting gets only what the shipped worker writes there:
-# mlv2_sd_strikes, mlv2_sd_boot.log and their .tmp replacements.
+# One stop: a start that finds the record, any strike or no strike file ends before the
+# guard call. The record never passes 64 KiB. In /setting only it, mlv2_sd_strikes,
+# mlv2_sd_boot.log and the .tmp of the last two are written.
 #
-# Thread lines: tid state utime stime wchan SigPnd SigBlk name. Times are clock
-# ticks; signal masks are hex without leading zeros.
+# Thread lines: tid state utime stime start wchan TracerPid SigPnd SigBlk name. Times are
+# clock ticks; signal masks are hex without leading zeros.
 set -eu
 [ "$#" -eq 1 ] || exit 2
 digest=$1
@@ -27,9 +25,8 @@ proc=/proc
 card_dev=/dev/mmca1
 guard=./guard
 host=0
-# Host mode is for tests/mlv2_sd_boot_harness.py only: the hook starts this
-# worker with PATH alone in its environment. Every path above then comes from
-# MLV2_SD_HOST_*, and the worker refuses to start unless all of them are set.
+# Host mode is for tests/mlv2_sd_boot_harness.py only: every path above then comes
+# from MLV2_SD_HOST_*, and all of them must be set.
 case "${MLV2_SD_HOST:-}" in
     '') ;;
     1)
@@ -79,9 +76,7 @@ verify_tar() {
     esac
 }
 # Appends "<boot id> <OUTCOME>" to the boot log. Before an append would take the
-# log past 8 KiB it keeps the newest 4 KiB of complete lines: the last 4097 bytes
-# less their first line, which is either partial or, when the cut falls on a
-# line boundary, only the newline that ends the older line. A failed log write
+# log past 8 KiB it keeps the newest 4 KiB of complete lines. A failed log write
 # never stops the worker.
 sd_log() {
     log_line="$boot_id $1"
@@ -98,9 +93,8 @@ sd_log() {
     fi
     echo "$log_line" >> "$boot_log" || :
 }
-# Prints the strike count. A missing file is 0. An unreadable or empty file, a
-# malformed one (anything but decimal digits without a leading zero) or one out
-# of range (over 99) fails.
+# Prints the strike count. An unreadable, empty or malformed file, or a count over
+# 99, fails.
 read_strikes() {
     if [ ! -e "$strikes_file" ]; then
         echo 0
@@ -112,8 +106,7 @@ read_strikes() {
         *) return 1 ;;
     esac
 }
-# Checked strike write: temporary file, rename, sync, read-back. Any failed
-# step fails the write.
+# Checked strike write: temporary file, rename, sync, read-back.
 write_strikes() {
     if ! echo "$1" > "$strikes_file.tmp" ||
         ! "$bb" mv -f "$strikes_file.tmp" "$strikes_file"; then
@@ -131,8 +124,7 @@ uptime_secs() {
     case "$up" in '' | *[!0-9]*) return 1 ;; esac
     echo "$up"
 }
-# Start time of process $1 (field 22 of /proc/<pid>/stat, clock ticks after
-# boot). With the PID it names one process: a reused PID starts later.
+# Start time of process $1 (field 22 of its stat). With the PID it names one process.
 proc_start() {
     pstat=$("$bb" cat "$proc/$1/stat" 2>/dev/null) || return 1
     pstat=${pstat##*") "}
@@ -158,13 +150,22 @@ size_of() {
 }
 # Reads stat, wchan and status of every im.elf thread into RAM file $1 with one
 # grep, thread by thread in that order, so that it is quick before the stop.
+# A thread that ends meanwhile makes grep fail, so only an empty result is a failure.
 capture() {
     files=""
     for t in "$proc/$im_pid/task"/*; do files="$files $t/stat $t/wchan $t/status"; done
     # Word splitting is wanted: the paths hold no blanks.
     # shellcheck disable=SC2086
     "$bb" grep -h -e '^[0-9][0-9]* (' -e '^[^:]*$' -e '^SigPnd:' -e '^ShdPnd:' \
-        -e '^SigBlk:' $files > "$1" 2>/dev/null || :
+        -e '^SigBlk:' -e '^TracerPid:' $files > "$1" 2>/dev/null || :
+    [ -s "$1" ]
+}
+# A part of the record is lost. Later samples are still tried, but this start never
+# logs MLV2_SD_RECORD_DONE and exits nonzero.
+record_failed=0
+lost() {
+    if [ "$record_failed" -eq 0 ]; then sd_log MLV2_SD_RECORD_FAILED; fi
+    record_failed=1
 }
 # Sets hex to the mask that ends status line $1, without leading zeros.
 mask() {
@@ -175,7 +176,7 @@ mask() {
 emit() {
     [ -n "$tid" ] || return 0
     threads=$((threads + 1))
-    echo "$tid $state $ut $st $wchan $pnd $blk $name"
+    echo "$tid $state $ut $st $start $wchan $trc $pnd $blk $name"
 }
 # Prints one line per thread of a capture on stdin, then the count and the signals
 # pending for the whole process.
@@ -186,17 +187,18 @@ format() {
             SigPnd:*) mask "$raw"; pnd=$hex ;;
             ShdPnd:*) mask "$raw"; shd=$hex ;;
             SigBlk:*) mask "$raw"; blk=$hex ;;
+            TracerPid:*) trc=${raw##*[!0-9]} ;;
             [0-9]*" ("*)
                 emit
                 tid=${raw%% *}
                 name=${raw#*"("}
                 name=${name%")"*}
-                wchan=- pnd=- blk=-
+                wchan=- pnd=- blk=- trc=-
                 set -f
                 # shellcheck disable=SC2086
                 set -- ${raw##*") "}
                 set +f
-                state=${1:--} ut=${12:--} st=${13:--}
+                state=${1:--} ut=${12:--} st=${13:--} start=${20:--}
                 ;;
             *) wchan=$raw ;;
         esac
@@ -206,14 +208,15 @@ format() {
 }
 # Appends the RAM file "part" to the record and syncs. If that, $2 bytes kept free
 # for later parts and 512 for notes would pass the cap, it appends a note instead:
-# a part is whole or absent.
+# a part is whole or absent. Only the 5 s sample and the kernel messages may be absent.
 put_part() {
     part_size=$(size_of part)
     if [ $(($(size_of "$record") + part_size + $2 + 512)) -gt "$record_cap" ]; then
-        echo "SKIPPED $1 bytes=$part_size" > part
+        echo "SKIPPED $1 bytes=$part_size" > part || lost
+        case "$1" in 5 | kernel) ;; *) lost ;; esac
     fi
-    "$bb" cat part >> "$record" || :
-    "$bb" sync || :
+    "$bb" cat part >> "$record" || lost
+    "$bb" sync || lost
 }
 # Writes the capture in "raw", taken at uptime $2, as sample $1.
 put_sample() {
@@ -222,7 +225,7 @@ put_sample() {
         im=same
         if [ "$now_start" != "$im_start" ]; then im=changed; fi
     fi
-    { echo "SAMPLE $1 up=$2 im=$im"; format < raw; } > part || :
+    { echo "SAMPLE $1 up=$2 im=$im"; format < raw; } > part || lost
     "$bb" rm -f raw || :
     keep=0
     # The 5 s sample gives way to the 30 and 90 s ones.
@@ -303,14 +306,6 @@ if [ -e "$record" ]; then
     sd_log MLV2_SD_RECORD_EXISTS
     exit 0
 fi
-# Space for the record and as much again for the camera's own files. BusyBox here has
-# no df, so writing a file is the check. Done now because the wait below hides its time.
-if ! "$bb" dd if=/dev/zero of="$record.tmp" bs=1024 count=128 2>/dev/null ||
-    ! "$bb" rm -f "$record.tmp"; then
-    "$bb" rm -f "$record.tmp" || :
-    sd_log MLV2_SD_RECORD_NO_SPACE
-    exit 0
-fi
 
 remaining=120
 im_pid=""
@@ -345,8 +340,6 @@ while :; do
     "$bb" sleep 1
 done
 cd "$stage"
-# The outcome goes to the /setting log only: a full /tmp_bt is one cause, and the
-# receipt is there. Not a strike: guard install has not been tried.
 if ! verify_tar ||
     ! "$bb" tar -xf card.tar ||
     ! "$bb" rm -f card.tar ||
@@ -363,17 +356,16 @@ if [ "$rc" -eq 0 ] &&
 fi
 "$bb" rm -f check.log || :
 if [ "$rc" -ne 0 ]; then
-    sd_log MLV2_SD_GUARD_CHECK_FAILED
+    # 6: the check found less than 128 KiB free in /setting.
+    if [ "$rc" -eq 6 ]; then sd_log MLV2_SD_RECORD_NO_SPACE; else sd_log MLV2_SD_GUARD_CHECK_FAILED; fi
     exit "$rc"
 fi
-# Strike counter. It protects only against failures after its increment:
-# failures in the preload, the reader, the extraction or guard check happen
-# before it and are not counted.
-if ! strikes=$(read_strikes); then
+# One counted strike, or no strike file, is enough to end here.
+if ! [ -f "$strikes_file" ] || ! strikes=$(read_strikes); then
     sd_log MLV2_SD_STRIKE_STOP
     exit 1
 fi
-if [ "$strikes" -ge 2 ]; then
+if [ "$strikes" -ne 0 ]; then
     sd_log MLV2_SD_STRIKE_STOP
     exit 0
 fi
@@ -383,11 +375,15 @@ if ! run_tmo "$reader" --present; then
     sd_log MLV2_SD_PACKAGE_UNAVAILABLE
     exit 0
 fi
+if [ -z "$im_start" ]; then
+    lost
+    exit 1
+fi
 # The sync of the strike write covers this header. A record that ends after it
 # means the guard never came back.
 read_up
 record_open=1
-if ! echo "MLV2_STOP_ONLY 1 boot=$boot_id up_worker=$up_worker up_header=$up_now" > "$record"; then
+if ! echo "MLV2_STOP_ONLY 1 boot=$boot_id pid=$im_pid start=$im_start up_worker=$up_worker up_header=$up_now" > "$record"; then
     sd_log MLV2_SD_RECORD_NO_SPACE
     exit 1
 fi
@@ -409,13 +405,23 @@ done
 # next to each other. It waits in RAM until the guard is back.
 read_up
 up_base=$up_now
-capture raw
+if ! capture raw; then
+    staging=0
+    lost
+    exit 1
+fi
 # Again right before guard install, which must not run with the card gone.
 if ! run_tmo "$reader" --present; then
     staging=0
     echo MLV2_SD_PACKAGE_UNAVAILABLE
     sd_log MLV2_SD_PACKAGE_UNAVAILABLE
     exit 0
+fi
+# The two files that keep a later start from a second stop.
+if ! [ -s "$strikes_file" ] || ! [ -s "$record" ]; then
+    staging=0
+    lost
+    exit 1
 fi
 guard_started=1
 staging=0
@@ -439,7 +445,8 @@ fi
 {
     echo "GUARD rc=$rc up_before=$up_before up_after=$up_now"
     "$bb" tail -n "+$((${receipt_lines:-0} + 1))" receipt
-} > part || :
+} > part || lost
+"$bb" grep -q '^MLV2_RESULT=' part || lost
 put_part guard 0
 "$bb" rm -f card.tar guard mlv2.req || :
 put_sample baseline "$up_base"
@@ -448,20 +455,27 @@ for at in 5 30 90; do
     wait_until "$at" $((at - last))
     last=$at
     read_up
-    capture raw
+    capture raw || lost
     put_sample "$at" "$up_now"
 done
 room=$((record_cap - $(size_of "$record") - 1024))
 if [ "$room" -gt 16384 ]; then room=16384; fi
 if [ "$room" -ge 1024 ]; then
-    { echo "KERNEL last=$room"; "$bb" dmesg | "$bb" tail -c "$room"; echo; } > part || :
+    { echo "KERNEL last=$room"; "$bb" dmesg | "$bb" tail -c "$room"; echo; } > part || lost
     put_part kernel 0
 else
-    echo "SKIPPED kernel room=$room" > part || :
+    echo "SKIPPED kernel room=$room" > part || lost
     put_part kernel 0
 fi
 read_up
-sd_log MLV2_SD_RECORD_DONE
-echo "DONE up=$up_now" > part || :
+word=DONE
+if [ "$record_failed" -ne 0 ]; then word=FAILED; fi
+echo "$word up=$up_now" > part || lost
 put_part done 0
+if [ "$record_failed" -eq 0 ]; then
+    sd_log MLV2_SD_RECORD_DONE
+elif [ "$rc" -eq 0 ]; then
+    rc=1
+fi
+"$bb" sync || :
 exit "$rc"
