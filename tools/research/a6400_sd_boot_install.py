@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import signal
@@ -128,6 +129,12 @@ STAGE_TAG = "__A6400_SDBOOT_STAGE__"
 LAUNCH_TAG = "__A6400_SDBOOT_LAUNCHED__"
 DONE_TAG = "__A6400_SDBOOT_DONE__"
 FAIL_TAG = "__A6400_SDBOOT_FAIL__"
+# What the camera's loader (glibc 2.11.2) writes to stderr for each preload name it cannot load, every time a
+# program starts. It splits the file at spaces, tabs, newlines and colons and ends a name at a NUL, so whatever
+# bytes the file holds, one warning is one whole line.
+LOADER_WARNING = re.compile(
+    r"ERROR: ld\.so: object '[^ \t\n:\0]+' from /etc/ld\.so\.preload cannot be preloaded: ignored\."
+)
 # Exit codes of the debugger modes: refused, or interrupted before the stage, so no camera change; stopped
 # with a known state, every file read back if a worker was launched; stopped with the camera state unknown: an
 # interrupt once the stage began, and after the launch any lost answer (the closing exec's too), local error or
@@ -511,10 +518,13 @@ finish "{DONE_TAG}:{nonce}:UNINSTALLED"
 def locked_command(body: str) -> str:
     """One exec that runs ``body`` while its shell holds the installer lock, and stops if ``/tmp_bt`` is not RAM.
 
+    Its stderr goes first: over a damaged preload the loader warns there for every program the shell starts, which
+    could push the tag past the reply's size limit. The exit status and the tags still tell every failure.
     No double quotes, here or in ``body``: the command may pass through a Windows command line.
     """
     return (
-        f"b=/bin/busybox ; $b grep -q ' {TMP_BT} tmpfs rw[, ]' /proc/mounts || {{ echo {NO_RAM_TAG} ; exit 1 ; }} ; "
+        "exec 2>/dev/null ; b=/bin/busybox ; "
+        f"$b grep -q ' {TMP_BT} tmpfs rw[, ]' /proc/mounts || {{ echo {NO_RAM_TAG} ; exit 1 ; }} ; "
         f"exec 9>>{LOCK_PATH} ; $b flock -n 9 || {{ echo {LOCKED_TAG} ; exit 1 ; }} ; {body}"
     )
 
@@ -535,7 +545,7 @@ def stage_command(nonce: str, run_before: bytes | None, need_kib: int) -> str:
     return locked_command(
         f"{unchanged} || {{ echo {MOVED_TAG} ; exit 1 ; }} ; "
         f"$b rm -rf {RUN_ROOT} && $b mkdir {RUN_ROOT} {stage} || exit 1 ; "
-        f"$b dd if=/dev/zero of={stage}/space bs=1024 count={need_kib} 2>/dev/null || "
+        f"$b dd if=/dev/zero of={stage}/space bs=1024 count={need_kib} || "
         f"{{ $b rm -rf {RUN_ROOT} ; echo {FULL_TAG} ; exit 1 ; }} ; "
         f"$b rm {stage}/space && echo open {nonce} > {RUN_PATH} && "
         f"case $($b cat {RUN_PATH}) in 'open {nonce}') echo {STAGE_TAG}:{nonce}:OK ;; *) exit 1 ;; esac"
@@ -641,6 +651,23 @@ class ExecResult:
     output: str
     truncated: bool = False
 
+    @property
+    def answer(self) -> str:
+        """The output without its last newline; a truncated one says so, and then equals no tag line."""
+        cut = "\n[Output truncated]" if self.truncated else ""
+        return self.output.removesuffix("\n") + cut
+
+
+def split_loader_warnings(output: str) -> tuple[list[str], str]:
+    """The loader warnings ``output`` starts with, and everything from the first line that is not one."""
+    warnings = []
+    while True:
+        line, newline, rest = output.partition("\n")
+        if not newline or LOADER_WARNING.fullmatch(line) is None:
+            return warnings, output
+        warnings.append(line)
+        output = rest
+
 
 class DebuggerTransport(Protocol):
     """What the installer needs from ``tools.camera_debugger``; tests inject a fake."""
@@ -681,9 +708,21 @@ class CommandPrefixTransport:
         return proc.stdout.strip()
 
     def _run(self, args: list[str], timeout: float) -> tuple[int, str]:
+        # A Windows Python writes to a pipe in the ANSI code page and fails on a character outside it, which a
+        # loader warning about random bytes holds. WSLENV hands the variable on to Windows programs.
+        shared = [v for v in (os.environ.get("WSLENV"), "PYTHONIOENCODING") if v]
+        env = {
+            **os.environ,
+            "PYTHONIOENCODING": "utf-8",
+            "WSLENV": ":".join(shared),
+        }
         try:
             proc = subprocess.run(
-                [*self.prefix, *args], capture_output=True, timeout=timeout, check=False
+                [*self.prefix, *args],
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise TransportError(
@@ -715,6 +754,8 @@ class CommandPrefixTransport:
 
     def exec(self, command: str) -> ExecResult:
         status, out = self._run(["exec", command], 60)
+        if self.windows:
+            out = out.replace("\r\n", "\n")
         tail = "\n[Output truncated]\n"
         truncated = out.endswith(tail)
         return ExecResult(status, out[: -len(tail)] if truncated else out, truncated)
@@ -782,6 +823,8 @@ class CameraSession:
         self.stage_begun = False
         # Set just before the launching exec: from there the worker may have written to flash.
         self.launch_begun = False
+        # Every loader warning taken off a reply, for the run's record.
+        self.loader_warnings: list[str] = []
         self._reads = 0
 
     def read(self, remote: str, label: str, limit: int = SMALL_READ_LIMIT) -> bytes:
@@ -801,11 +844,15 @@ class CameraSession:
             return None
 
     def exec(self, command: str) -> ExecResult:
+        """The reply to ``command``, without the loader warnings it starts with."""
         if len(command.encode("utf-8")) >= EXEC_PAYLOAD_LIMIT:
             raise ValueError(
                 f"exec command is {len(command)} bytes; the daemon takes at most {EXEC_PAYLOAD_LIMIT - 1}"
             )
-        return self.transport.exec(command)
+        reply = self.transport.exec(command)
+        warnings, rest = split_loader_warnings(reply.output)
+        self.loader_warnings += warnings
+        return ExecResult(reply.status, rest, reply.truncated)
 
 
 def camera_identity(session: CameraSession) -> dict[str, str]:
@@ -1058,8 +1105,8 @@ def _stage_and_launch(
         raise RunFailed(
             f"stage exec failed ({exc}); nothing under /setting or /etc was changed"
         ) from exc
-    answer = staged.output.strip()
-    refusal = refusals.get(answer.rpartition("\n")[2])
+    answer = staged.answer
+    refusal = refusals.get(answer)
     if refusal is not None:
         raise Refused(refusal)
     if staged.status != 0 or answer != f"{STAGE_TAG}:{nonce}:OK":
@@ -1082,9 +1129,9 @@ def _stage_and_launch(
         raise StateUnknown(
             f"the launching exec failed ({exc}); the worker may have started or been killed"
         ) from exc
-    if launched.status != 0 or launched.output.strip() != f"{LAUNCH_TAG}:{nonce}":
+    if launched.status != 0 or launched.answer != f"{LAUNCH_TAG}:{nonce}":
         raise StateUnknown(
-            f"the launching exec answered status {launched.status} with {launched.output.strip()!r}"
+            f"the launching exec answered status {launched.status} with {launched.answer!r}"
         )
 
 
@@ -1096,7 +1143,7 @@ def close_run(session: CameraSession, nonce: str, word: str) -> None:
             closed = session.exec(close_command(nonce, word))
         except TransportError as exc:
             raise StateUnknown(f"the closing exec failed ({exc})") from exc
-        answer = closed.output.strip()
+        answer = closed.answer
         if closed.status == 0 and answer == f"{CLOSED_TAG}:{nonce}:OK":
             return
         if answer != LOCKED_TAG or session.clock() >= deadline:
@@ -1629,6 +1676,7 @@ def run_debugger_mode(
                     else CommandPrefixTransport(prefix)
                 )
                 session = CameraSession(transport, out_dir, sleep=sleep, clock=clock)
+                record["loader_warnings"] = session.loader_warnings
                 if mode == "backup-etc":
                     result = run_backup_etc(session, out_dir)
                 elif mode == "install":

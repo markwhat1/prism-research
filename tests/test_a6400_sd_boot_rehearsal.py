@@ -202,13 +202,15 @@ class RehearsalTests(unittest.TestCase):
             (self.run_dir() / "camera/etc/ld.so.preload").read_bytes(), DEBUGGER_LINE
         )
         # Every damaged preload was repaired, and the result says so.
-        for kind in ("empty", "missing", "near-copy"):
+        for kind in ("empty", "missing", "near-copy", "cut-name", "random-bytes"):
             self.assertIn(f"{kind} preload: uninstall refused with exit 2", text)
             self.assertIn(
                 f"after the repair of the {kind} preload: `{DEBUGGER_LINE!r}`", text
             )
             repaired = self.run_dir() / f"camera-preload-{kind}/etc/ld.so.preload"
             self.assertEqual(repaired.read_bytes(), DEBUGGER_LINE)
+        for count in (1, 2):
+            self.assertIn(f"the loader's {count} warning(s) came before", text)
         # Each killed or late worker had its own camera, and nothing of it is left.
         self.assertIn("uninstall exited 0 and the next install exited 0", text)
         self.assertIn("the install ended at its own time limit with exit 4", text)
@@ -399,6 +401,19 @@ class RehearsalTests(unittest.TestCase):
                     "m.stage_preload = stage"
                 ),
                 "empty preload: repair-preload exited 2",
+            ),
+            (
+                "a loader warning counts as an unknown answer",
+                "m.split_loader_warnings = lambda output: ([], output)",
+                "cut-name preload: repair-preload exited 3",
+            ),
+            (
+                "the loader warnings are not in the record",
+                (
+                    "real = m.split_loader_warnings\n"
+                    "m.split_loader_warnings = lambda output: ([], real(output)[1])"
+                ),
+                "cut-name preload: repair-preload recorded []",
             ),
         ):
             with self.subTest(installer=name):
@@ -648,6 +663,41 @@ class RehearsalTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = rehearsal.main(["fake-debugger", str(camera), "exec", command])
         return rc, out.getvalue()
+
+    def test_the_fake_loader_warns_by_the_cameras_rules(self) -> None:
+        camera = self.out / "camera"
+        for folder in ("tmp_bt", "setting", "etc"):
+            (camera / folder).mkdir(parents=True)
+        (camera / "setting/here.so").touch()
+        (camera / rehearsal.MOUNTS).write_text(rehearsal.MOUNT_TABLE, encoding="ascii")
+        preload = camera / "etc/ld.so.preload"
+        for data, names in (
+            (b"", []),
+            (b"/setting/here.so\n", []),
+            (b"/setting/here.so /setting/a:b\tc\n\n", [b"/setting/a", b"b", b"c"]),
+            (b"a#b c\nd", [b"a", b"d"]),
+            (b"a\0b c\nd\0e", [b"a", b"d"]),
+            (b"'\r\xff\x0b", [b"'\r\xff\x0b"]),
+        ):
+            with self.subTest(data):
+                preload.write_bytes(data)
+                self.assertEqual(
+                    rehearsal.loader_warnings(camera),
+                    b"".join(
+                        b"ERROR: ld.so: object '" + name + b"' from /etc/ld.so.preload "
+                        b"cannot be preloaded: ignored.\n"
+                        for name in names
+                    ),
+                )
+        # The shell's own warning comes first, its programs' after it, and a reply over one frame is cut.
+        command = rehearsal.MARKER_REMOVE_COMMAND
+        for size, cut in ((20, False), (900, True)):
+            preload.write_bytes(b"x" * size)
+            warning = rehearsal.loader_warnings(camera).decode("ascii")
+            _, text = self.fake_exec(camera, command)
+            self.assertTrue(text.startswith(warning * 2))
+            self.assertEqual(text.endswith("\n[Output truncated]\n"), cut)
+            self.assertEqual(text.endswith("\nMARKER_REMOVED\n"), not cut)
 
     def test_the_fake_debugger_keeps_the_lock_and_runs_only_known_commands(
         self,

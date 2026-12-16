@@ -91,11 +91,26 @@ DEBUGGER_EXE = installer.DEBUGGER_EXE
 DEBUGGER_LINE = installer.DEBUGGER_PRELOAD_ENTRY.encode("ascii") + b"\n"
 HOOK_LINE = installer.PRELOAD_ENTRY.encode("ascii") + b"\n"
 STOCK_BAK = "ld.so.preload.stock_bak"
+# Two broken names: a quote, control characters, a carriage return and bytes that are not UTF-8.
+RANDOM_PRELOAD = (
+    b"7c\xc4\xe2_\x96%^\xaa'!\x1e\x1eK\x87r\n\xf3\r\x0b\xff\xe2\x82\xac$(x)\x17"
+)
 # What the installed boot worker writes to /setting, and an uninstall leaves there.
 BOOT_FILES = {harness.STRIKES, harness.BOOT_LOG}
 CLEAR_SECS = 60
 LOG_LIMIT = 8192
 SAFE_PATH = "/usr/bin:/bin"
+# While the preload names a missing library, the tools in this subfolder stand ahead of the host's: each prints
+# the loader's warnings and then runs the host's tool. They are the programs the installer's commands start.
+LOADER_DIR = "loader"
+LOADER_TOOLS = (
+    *("cat", "chmod", "cmp", "cp", "cut", "dd", "flock", "grep", "mkdir", "mv", "rm"),
+    *("sha1sum", "sha256sum", "sh", "sync"),
+)
+LOADER_TOOL = """#!/bin/sh
+printf '%s' "$LOADER_SAYS" >&2
+exec "/usr/bin/${0##*/}" "$@"
+"""
 OWNER_FLAGS = [
     "--owner-authorized-sd-boot",
     "--confirm-firmware-200",
@@ -181,6 +196,11 @@ STAND_INS = (
     (
         "the damaged preload: a file changed on this PC while the fake debugger still answers. A camera "
         "restarted with an empty or missing one does not start the debugger, and this repair cannot reach it"
+    ),
+    (
+        "the loader's warnings about a missing library: printed by the fake debugger and by stand-ins ahead of "
+        "this PC's tools, by rules read from the camera's own loader; that loader did not run, and neither did "
+        "the Windows side of the debugger"
     ),
     "the card reader and guard: scripts; the built ARM reader and guard did not run",
     "im.elf, /proc, the card device and the clock: the harness's files and fake time",
@@ -336,6 +356,38 @@ def known_exec(command: str) -> bool:
     )
 
 
+def loader_warnings(camera: Path) -> bytes:
+    """What the camera's loader writes to stderr when any program starts.
+
+    The rules are those of the dump's ld-linux.so.3 (glibc 2.11.2), read in its disassembly: ``#`` starts a
+    comment; names end at a space, tab, newline or colon; a NUL hides the rest, except a last name without an end.
+    """
+    preload = camera / installer.PRELOAD_PATH.lstrip("/")
+    data = preload.read_bytes() if preload.is_file() else b""
+    data = re.sub(rb"#[^\n]*", lambda found: b" " * len(found[0]), data)
+    last = re.search(rb"[^ \t\n:]*\Z", data)
+    assert last is not None
+    names = re.split(rb"[ \t\n:]", data[: last.start()].partition(b"\0")[0])
+    names.append(last[0].partition(b"\0")[0])
+    return b"".join(
+        b"ERROR: ld.so: object '%s' from /etc/ld.so.preload cannot be preloaded: ignored.\n"
+        % name
+        for name in names
+        if name
+        and not os.path.isfile(os.path.join(os.fsencode(camera), name.lstrip(b"/")))
+    )
+
+
+def loader_env(camera: Path, warnings: bytes) -> dict[str, str]:
+    """The variables that make every tool a fake exec starts, the worker's too, print ``warnings`` first."""
+    folder = camera / LOADER_DIR
+    folder.mkdir(exist_ok=True)
+    for name in LOADER_TOOLS:
+        (folder / name).write_text(LOADER_TOOL, encoding="ascii")
+        (folder / name).chmod(0o755)
+    return {"PATH": f"{folder}:{SAFE_PATH}", "LOADER_SAYS": os.fsdecode(warnings)}
+
+
 def _fake_exec(camera: Path, command: str) -> int:
     """Run one exec on the trees. Only the installer's own commands and the runbook's are known."""
     if not known_exec(command):
@@ -351,8 +403,11 @@ def _fake_exec(camera: Path, command: str) -> int:
         "MLV2_TEST_ETC_ROOT": str(camera / "etc"),
         **dict([worker_mark(camera)]),
     }
+    warnings = loader_warnings(camera)
+    if warnings:
+        env |= loader_env(camera, warnings)
     if (camera / HOLD_DIR).is_dir():
-        env["PATH"] = f"{camera / HOLD_DIR}:{SAFE_PATH}"
+        env["PATH"] = f"{camera / HOLD_DIR}:{env['PATH']}"
     # This PC has no /bin/busybox: its own tools stand in, as MLV2_TEST_NO_BUSYBOX does in the worker.
     local = _BUSYBOX.sub(r"\1=\2;", command).replace(
         "/proc/mounts", str(camera / MOUNTS)
@@ -376,7 +431,11 @@ def _fake_exec(camera: Path, command: str) -> int:
         proc.communicate()
         print("Debugger: Camera error -110: exec timed out", file=sys.stderr)
         return 1
-    print(output.decode("utf-8", "replace"), end="")
+    # The shell is a program too. The daemon keeps one frame of the reply and flags the rest as cut.
+    output = warnings + output
+    print(output[: installer.EXEC_PAYLOAD_LIMIT].decode("utf-8", "replace"), end="")
+    if len(output) > installer.EXEC_PAYLOAD_LIMIT:
+        print("\n[Output truncated]")
     return proc.returncode
 
 
@@ -1398,6 +1457,17 @@ class Rehearsal:
                 live.replace(HOOK_LINE, HOOK_LINE[:-1] + b" \n"),
                 f"{installer.PRELOAD_PATH} holds other entries: ",
             ),
+            # These two make the camera's loader warn into every reply.
+            (
+                "cut-name",
+                b"/setting/usb_debug_lau",
+                f"{installer.PRELOAD_PATH} does not hold ",
+            ),
+            (
+                "random-bytes",
+                RANDOM_PRELOAD,
+                f"{installer.PRELOAD_PATH} does not hold ",
+            ),
         ):
             camera = self.run_dir / f"camera-preload-{kind}"
             shutil.copytree(self.camera, camera)
@@ -1407,17 +1477,27 @@ class Rehearsal:
                 preload.unlink()
             else:
                 preload.write_bytes(data)
+            warnings = loader_warnings(camera).decode("utf-8", "replace").split("\n")
+            warnings.pop()
             try:
-                self.repair_and_uninstall(camera, kind, why)
+                self.repair_and_uninstall(camera, kind, why, warnings)
             except StepFailed as exc:
                 raise StepFailed(f"{kind} preload: {exc}") from exc
             notes.append(
                 f"{kind} preload: uninstall refused with exit 2 and changed nothing; repair-preload exited 0, "
                 "put back the exact original bytes and changed nothing else; uninstall then exited 0"
+                + (
+                    f"; the loader's {len(warnings)} warning(s) came before the stage and the launch answer, "
+                    "and are in the repair's record"
+                    if warnings
+                    else ""
+                )
             )
         return notes
 
-    def repair_and_uninstall(self, camera: Path, kind: str, why: str) -> None:
+    def repair_and_uninstall(
+        self, camera: Path, kind: str, why: str, warnings: list[str]
+    ) -> None:
         damaged = camera_trees(camera)
         before = everything(camera)
         calls = len(self.calls(camera))
@@ -1440,6 +1520,7 @@ class Rehearsal:
         self.expect_same(camera, before, "the refused uninstall")
 
         copy, digest = self.saved_preload
+        out = self.installer_out / f"{kind}-repair"
         rc, text = self.installer(
             camera,
             "--mode",
@@ -1449,11 +1530,17 @@ class Rehearsal:
             "--preload-sha256",
             digest,
             "--output-dir",
-            str(self.installer_out / f"{kind}-repair"),
+            str(out),
         )
         expect(
             rc == 0 and '"preload_repaired"' in text,
             f"repair-preload exited {rc}: {text[-900:]}",
+        )
+        # The shells of the stage and the launch warn; the closing one starts over the repaired preload.
+        record = json.loads((out / "run-receipt.json").read_text(encoding="utf-8"))
+        expect(
+            record["loader_warnings"] == warnings * 2,
+            f"repair-preload recorded {record['loader_warnings']!r}, not twice {warnings!r}",
         )
         preload = camera / "etc/ld.so.preload"
         after = preload.read_bytes() if preload.is_file() else None

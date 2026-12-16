@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -27,6 +28,7 @@ from unittest import mock
 
 from tests.test_mlv2_sd_boot_ilce6400 import _make_fw200_sd_build
 from tools.research import a6400_sd_boot_install as inst6400
+from tools.research import a6400_sd_boot_rehearsal as rehearsal
 
 OWNER = [
     "--owner-authorized-sd-boot",
@@ -64,7 +66,7 @@ RUN = "/tmp_bt/a6400_sdboot.run"
 FOLDERS = "/tmp_bt/a6400_sdboot"
 # Every exec but the launch checks the RAM disk and takes the lock before anything else.
 LOCKED_PREFIX = (
-    "b=/bin/busybox ; $b grep -q ' /tmp_bt tmpfs rw[, ]' /proc/mounts || "
+    "exec 2>/dev/null ; b=/bin/busybox ; $b grep -q ' /tmp_bt tmpfs rw[, ]' /proc/mounts || "
     "{ echo __A6400_SDBOOT_NO_RAM__ ; exit 1 ; } ; exec 9>>/tmp_bt/a6400_sdboot.flock ; "
     "$b flock -n 9 || { echo __A6400_SDBOOT_LOCKED__ ; exit 1 ; } ; "
 )
@@ -89,6 +91,8 @@ def _live_transport_forbidden(*_args: object, **_kwargs: object) -> object:
     raise LiveTransportReached("a test reached the live debugger transport constructor")
 
 
+# For the one test that runs a local script as the prefix.
+PrefixTransport = inst6400.CommandPrefixTransport
 # Every test in this module runs with the live transport constructor replaced by a failure.
 _LIVE_TRANSPORT_GUARD = mock.patch.object(
     inst6400, "CommandPrefixTransport", _live_transport_forbidden
@@ -156,7 +160,8 @@ class FakeCamera:
 
     ``exec`` knows only the installer's stage, launch and closing commands. Stage and closing run with
     ``sh`` on the tree; the launch runs the pushed worker there through the ``MLV2_TEST_*`` overrides.
-    The lock is a real ``flock`` in all three.
+    The lock is a real ``flock`` in all three. Over a preload that names a missing library every reply starts
+    with the loader's warnings, and so does the stderr of every program the stage and closing execs start.
     """
 
     def __init__(self, root: Path, *, pid: int = 1234) -> None:
@@ -167,6 +172,20 @@ class FakeCamera:
         self.read_faults: dict[str, Exception] = {}
         self.on_launch = self.run_worker
         self.path = SYSTEM_BIN_PATH
+        # Set to keep the loader warning the same after the preload was repaired.
+        self.warnings: bytes | None = None
+
+    def loader_warnings(self) -> bytes:
+        if self.warnings is not None:
+            return self.warnings
+        return rehearsal.loader_warnings(self.root)
+
+    def reply(self, status: int, output: bytes) -> inst6400.ExecResult:
+        """What the installer gets of one frame, as tools.camera_debugger decodes it."""
+        limit = inst6400.EXEC_PAYLOAD_LIMIT
+        return inst6400.ExecResult(
+            status, output[:limit].decode("utf-8", "replace"), len(output) > limit
+        )
 
     def cam(self, remote: str) -> Path:
         return self.root / remote.lstrip("/")
@@ -182,10 +201,10 @@ class FakeCamera:
             return self.shell(command)
         launched = LAUNCH_RE.fullmatch(command)
         if launched:
+            warnings = self.loader_warnings()
             self.on_launch(launched["worker"], launched["nonce"])
-            return inst6400.ExecResult(
-                0, f"__A6400_SDBOOT_LAUNCHED__:{launched['nonce']}\n"
-            )
+            tag = f"__A6400_SDBOOT_LAUNCHED__:{launched['nonce']}\n"
+            return self.reply(0, warnings + tag.encode())
         raise AssertionError(f"unexpected exec: {command!r}")
 
     def shell(self, command: str) -> inst6400.ExecResult:
@@ -195,16 +214,19 @@ class FakeCamera:
             .replace("/tmp_bt/", f"{self.root}/tmp_bt/")
             .replace("/proc/mounts", f"{self.root}/mounts")
         )
+        warnings = self.loader_warnings()
+        env = {"PATH": self.path}
+        if warnings:
+            env = rehearsal.loader_env(self.root, warnings)
         proc = subprocess.run(
-            ["sh", "-c", local],
-            env={"PATH": self.path},
+            ["/bin/sh", "-c", local],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=60,
             check=False,
-            text=True,
         )
-        return inst6400.ExecResult(proc.returncode, proc.stdout)
+        return self.reply(proc.returncode, warnings + proc.stdout)
 
     def push(self, local: Path, remote: str) -> None:
         self.calls.append(("push", remote))
@@ -1105,8 +1127,8 @@ class ExitCodeTests(DebuggerTestCase):
 
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
-class RepairPreloadTests(DebuggerTestCase):
-    """The saved original preload goes back over a damaged one, and nothing else changes."""
+class RepairTestCase(DebuggerTestCase):
+    """A camera with a live preload to damage, and the saved original that ``repair-preload`` puts back."""
 
     ORIGINAL = LAUNCHER_LINE + b"\n\n"
 
@@ -1138,6 +1160,11 @@ class RepairPreloadTests(DebuggerTestCase):
         self.preload.unlink(missing_ok=True)
         if content is not None:
             self.preload.write_bytes(content)
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class RepairPreloadTests(RepairTestCase):
+    """The saved original preload goes back over a damaged one, and nothing else changes."""
 
     def other_files(self) -> dict[str, bytes]:
         return {
@@ -1242,6 +1269,194 @@ class RepairPreloadTests(DebuggerTestCase):
         self.assertIn("plan only", err)
         self.assertIn("PLAN repair-preload", out)
         self.assertEqual(self.camera.calls, [])
+
+
+@unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
+class LoaderWarningTests(RepairTestCase):
+    """A damaged preload makes the camera's loader warn into every reply; the repair must run through that."""
+
+    DAMAGED: ClassVar[dict[str, tuple[bytes, int]]] = {
+        "cut in the middle": (b"/setting/usb_debug_lau", 1),
+        "random bytes": (rehearsal.RANDOM_PRELOAD, 2),
+        "two broken lines": (b"/setting/usb_debug_lau\n/setting/mlv2_sd_bo\n", 2),
+        # Each of the stage exec's programs warns too; with theirs in the reply, the tag would be cut off.
+        "a long name": (b"/" + b"x" * 3800, 1),
+    }
+
+    def record(self) -> dict[str, Any]:
+        """The newest run's record."""
+        paths = self.project.glob("artifacts/a6400-sd-boot-debugger/*/run-receipt.json")
+        newest = max(paths, key=lambda path: path.stat().st_mtime_ns)
+        return cast("dict[str, Any]", json.loads(newest.read_text(encoding="utf-8")))
+
+    def damage(self, name: str) -> list[str]:
+        """Damage the preload; the warnings now come before every answer of the run, the closing one too."""
+        data, count = self.DAMAGED[name]
+        self.set_preload(data)
+        self.camera.warnings = None
+        self.camera.warnings = self.camera.loader_warnings()
+        lines = self.camera.warnings.decode("utf-8", "replace").split("\n")[:-1]
+        self.assertEqual(len(lines), count)
+        self.camera.calls.clear()
+        return lines
+
+    @contextlib.contextmanager
+    def reply_changed(
+        self, step: str, change: Callable[[inst6400.ExecResult, str], object]
+    ) -> Any:
+        """Pass the reply of one step, and its nonce, through ``change``."""
+        real = self.camera.exec
+        pattern = {"stage": STAGE_RE, "launch": LAUNCH_RE, "close": CLOSE_RE}[step]
+
+        def changed(command: str) -> object:
+            answer = real(command)
+            found = pattern.fullmatch(command)
+            return change(answer, found["nonce"]) if found else answer
+
+        with mock.patch.object(self.camera, "exec", changed):
+            yield
+
+    def test_the_repair_runs_through_the_warnings_and_records_them(self) -> None:
+        for name in self.DAMAGED:
+            with self.subTest(name):
+                lines = self.damage(name)
+                rc, _, err = self.repair()
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.preload.read_bytes(), self.ORIGINAL)
+                self.assertEqual(len(self.camera.ops("push")), 3)
+                self.assertEqual(self.record()["loader_warnings"], lines * 3)
+
+    def test_any_other_reply_behind_warnings_is_refused(self) -> None:
+        def result(
+            answer: inst6400.ExecResult, before: str = "", after: str = "", **kw: Any
+        ) -> inst6400.ExecResult:
+            at = answer.output.index("__A6400")
+            text = answer.output[:at] + before + answer.output[at:] + after
+            values = {"status": answer.status, "output": text, **kw}
+            return inst6400.ExecResult(**values)
+
+        warning = "ERROR: ld.so: object '{}' from {} cannot be preloaded: ignored.\n"
+        changes: dict[str, Callable[[inst6400.ExecResult, str], object]] = {
+            "an unexpected line": lambda a, n: result(a, "Segmentation fault\n"),
+            "a blank line": lambda a, n: result(a, "\n"),
+            "two names in one warning": lambda a, n: result(
+                a, warning.format("a b", "/etc/ld.so.preload")
+            ),
+            "a warning about another file": lambda a, n: result(
+                a, warning.format("a", "LD_PRELOAD")
+            ),
+            "a warning without its newline": lambda a, n: result(
+                a, warning.format("a", "/etc/ld.so.preload")[:-1]
+            ),
+            "a line after the tag": lambda a, n: result(a, after="more\n"),
+            "another run's nonce": lambda a, n: result(
+                a, output=a.output.replace(n, "0" * 32)
+            ),
+            "truncated": lambda a, n: result(a, truncated=True),
+            "a failed status": lambda a, n: result(a, status=1),
+        }
+        for step in ("stage", "launch", "close"):
+            for what, change in changes.items():
+                with self.subTest(step=step, reply=what):
+                    self.damage("random bytes")
+                    with self.reply_changed(step, change):
+                        rc, out, err = self.repair()
+                    self.assertNotIn("preload_repaired", out)
+                    if step == "stage":
+                        self.assertEqual(rc, inst6400.RC_FAILED, err)
+                        self.assertEqual(self.camera.ops("push"), [])
+                    else:
+                        self.assertEqual(rc, inst6400.RC_UNKNOWN, err)
+                    # Nothing that came back is lost: the warnings are in the record, the rest in the error.
+                    self.assertGreaterEqual(len(self.record()["loader_warnings"]), 2)
+                    if what == "truncated":
+                        self.assertIn("Output truncated", err)
+
+    def test_warnings_that_fill_the_reply_fail_at_the_stage(self) -> None:
+        self.set_preload(b"/" + b"x" * 4000)
+        rc, _, err = self.repair()
+        self.assertEqual(rc, inst6400.RC_FAILED)
+        self.assertIn("Output truncated", err)
+        self.assertEqual(self.camera.ops("push"), [])
+
+    def test_a_refusal_behind_warnings_is_still_that_refusal(self) -> None:
+        mounts = self.camera.cam("/mounts")
+        table = mounts.read_bytes()
+        self.damage("random bytes")
+        mounts.write_bytes(b"")
+        rc, _, err = self.repair()
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("is not mounted", err)
+        mounts.write_bytes(table)
+        with self.lock_held():
+            rc, _, err = self.repair()
+        self.assertEqual(rc, inst6400.RC_REFUSED)
+        self.assertIn("still holds the installer lock", err)
+        self.assertEqual(self.camera.ops("push"), [])
+
+        # Only a whole refusal counts: not a cut one, and not one behind a line that is no warning.
+        for change in (
+            lambda a, n: inst6400.ExecResult(a.status, a.output, True),
+            lambda a, n: inst6400.ExecResult(a.status, "odd\n" + a.output),
+        ):
+            with self.lock_held(), self.reply_changed("stage", change):
+                rc, _, err = self.repair()
+            self.assertEqual(rc, inst6400.RC_FAILED, err)
+
+    @contextlib.contextmanager
+    def lock_held(self) -> Any:
+        with open(self.camera.cam(inst6400.LOCK_PATH), "ab") as handle:
+            subprocess.run(["flock", "-n", "0"], stdin=handle, check=True)
+            yield
+
+    def test_a_held_lock_at_the_close_behind_warnings_is_tried_again(self) -> None:
+        self.damage("two broken lines")
+        tries: list[str] = []
+
+        def held_once(answer: inst6400.ExecResult, nonce: str) -> inst6400.ExecResult:
+            tries.append(nonce)
+            if len(tries) > 1:
+                return answer
+            assert self.camera.warnings is not None
+            text = self.camera.warnings.decode() + "__A6400_SDBOOT_LOCKED__\n"
+            # The run is closed by now on this fake; put it back, as a refused exec would have left it.
+            self.camera.cam(RUN).write_text(f"used {nonce}\n", encoding="ascii")
+            return inst6400.ExecResult(1, text)
+
+        with self.reply_changed("close", held_once):
+            rc, _, err = self.repair()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(tries), 2)
+
+    def test_a_windows_prefix_hands_over_any_name_unchanged(self) -> None:
+        """A Windows Python prints CRLF, and to a pipe in an ANSI code page unless it is told otherwise."""
+        self.set_preload(rehearsal.RANDOM_PRELOAD)
+        payload = self.camera.loader_warnings() + b"__TAG__\n"
+        program = self.tmp / "pwsh.exe"
+        program.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "shared = 'PYTHONIOENCODING' in os.environ['WSLENV'].split(':')\n"
+            "encoding = os.environ['PYTHONIOENCODING'] if shared else 'cp1252'\n"
+            "sys.stdout.reconfigure(encoding=encoding, errors='strict', newline='\\r\\n')\n"
+            f"print({payload!r}.decode(errors='replace'), end='')\n"
+            "if sys.argv[2] == 'cut': print('\\n[Output truncated]')\n",
+            encoding="utf-8",
+        )
+        program.chmod(0o755)
+        want = payload.decode("utf-8", "replace")
+        for shared in (None, "OTHER/p"):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("WSLENV", None)
+                if shared:
+                    os.environ["WSLENV"] = shared
+                transport = PrefixTransport([str(program)])
+                self.assertEqual(
+                    transport.exec("whole"), inst6400.ExecResult(0, want, False)
+                )
+                self.assertEqual(
+                    transport.exec("cut"), inst6400.ExecResult(0, want, True)
+                )
 
 
 @unittest.skipUnless(HAVE_SH, "needs a POSIX sh, coreutils and /proc")
