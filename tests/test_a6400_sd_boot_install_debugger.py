@@ -14,6 +14,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -2145,6 +2146,8 @@ class WorkerHostTests(unittest.TestCase):
                 'echo "$n" > "$FI_COUNTER"\n'
                 f'echo "$n {name} $*" >> "$FI_LOG"\n'
                 'if [ "$n" = "$FI_FAIL_AT" ]; then exit 1; fi\n'
+                # Damage from outside the worker, done during its FI_HARM_AT-th call.
+                'if [ "$n" = "${FI_HARM_AT:-0}" ]; then eval "$FI_HARM"; fi\n'
                 f"{short_cp if name == 'cp' else ''}{tail}\n",
                 encoding="ascii",
             )
@@ -2430,6 +2433,55 @@ class WorkerHostTests(unittest.TestCase):
             _, done, _ = self.run_worker(script, root, FI_CMP_FAIL_AT=str(at))
             self.assertTrue((done or b"").startswith(b"__A6400_SDBOOT_FAIL__:"))
             self.assertEqual(self.flash(root), before)
+
+    def assert_worker_only_reports_damage(
+        self, sync: int, when: str, script_after: bytes
+    ) -> None:
+        """Damage one file during the given sync (from 0) of a worker-only run; the check ``when`` must name it."""
+        script = self.worker_only_script()
+        _, _, log = self.run_worker(script, self.worker_only_tree())
+        syncs = [
+            line.split()[0] for line in log.splitlines() if line.split()[1] == "sync"
+        ]
+        self.assertEqual(len(syncs), 3, log)
+        # The system rm: the one on the worker's PATH is a counted wrapper.
+        rm = shutil.which("rm", path=SYSTEM_BIN_PATH)
+        cases = {
+            "marker_missing": ("setting/disable_sd_boot", None),
+            "preload_not_expected": ("etc/ld.so.preload", b"x"),
+            "stock_bak_missing_or_unreadable": ("etc/ld.so.preload.stock_bak", None),
+            "hook_not_the_builds": ("setting/mlv2_sd_boot_hook.so", b"x"),
+            "reader_not_the_builds": ("setting/mlv2_card_read.elf", None),
+        }
+        for why, (name, content) in cases.items():
+            with self.subTest(f"{why}_{when}"):
+                root = self.worker_only_tree()
+                want = self.flash(root)
+                want["setting/mlv2_sd_boot.sh"] = script_after
+                path = shlex.quote(str(root / name))
+                if content is None:
+                    del want[name]
+                    harm = f"{rm} -f {path}"
+                else:
+                    want[name] = content
+                    harm = f"printf {content.decode()} > {path}"
+                _, done, _ = self.run_worker(
+                    script, root, FI_HARM_AT=syncs[sync], FI_HARM=harm
+                )
+                self.assertEqual(
+                    done,
+                    f"__A6400_SDBOOT_FAIL__:{self.NONCE}:{why}_{when}\n".encode(),
+                )
+                # Only the damage and the script differ, so no .new file is left either.
+                self.assertEqual(self.flash(root), want)
+
+    def test_worker_only_keeps_the_old_script_after_damage_before_the_rename(
+        self,
+    ) -> None:
+        self.assert_worker_only_reports_damage(1, "before_rename", b"old worker\n")
+
+    def test_worker_only_is_no_success_after_damage_behind_the_rename(self) -> None:
+        self.assert_worker_only_reports_damage(2, "after", self.companion_data()["sh"])
 
     def test_plain_install_removes_the_marker_only_last_and_no_failure_succeeds(
         self,
