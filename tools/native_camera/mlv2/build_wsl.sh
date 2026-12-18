@@ -14,6 +14,9 @@
 # MLV2_ILCE6400_PATCH_EXIT=1 (joint form only, not with the switch above) builds that issue's second
 # diagnostic package, never to be shipped: the joint build with the worker sd_boot_ilce6400_patch_exit.sh.
 # It is refused unless MLV2.TAR is the shipped one, byte for byte.
+# MLV2_ILCE6400_INSTALL_EXIT=1 (joint form only, not with the two above) builds that issue's fix: the joint
+# build with the worker sd_boot_ilce6400_install_exit.sh, which ends after the install and leaves the mods ON.
+# The same MLV2.TAR check applies.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 usage() {
@@ -54,6 +57,13 @@ PATCH_EXIT="${MLV2_ILCE6400_PATCH_EXIT:-0}"
 if [[ "$PATCH_EXIT" != 0 && ( "$PATCH_EXIT" != 1 || "$FORM" != joint || "$STOP_ONLY" == 1 ) ]]; then
     echo "MLV2_ILCE6400_PATCH_EXIT must be 0 or 1, and 1 needs MLV2_ILCE6400_FORM=joint" \
         "without MLV2_ILCE6400_STOP_ONLY=1" >&2
+    exit 2
+fi
+INSTALL_EXIT="${MLV2_ILCE6400_INSTALL_EXIT:-0}"
+if [[ "$INSTALL_EXIT" != 0 && ( "$INSTALL_EXIT" != 1 || "$FORM" != joint || "$STOP_ONLY" == 1 ||
+    "$PATCH_EXIT" == 1 ) ]]; then
+    echo "MLV2_ILCE6400_INSTALL_EXIT must be 0 or 1, and 1 needs MLV2_ILCE6400_FORM=joint" \
+        "without MLV2_ILCE6400_STOP_ONLY=1 or MLV2_ILCE6400_PATCH_EXIT=1" >&2
     exit 2
 fi
 # poke() has no caller in the stop-only guard.
@@ -291,6 +301,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
             fi
             if [[ "$STOP_ONLY" == 1 ]]; then sd_pkg+=(--stop-only); fi
             if [[ "$PATCH_EXIT" == 1 ]]; then sd_pkg+=(--patch-exit); fi
+            if [[ "$INSTALL_EXIT" == 1 ]]; then sd_pkg+=(--install-exit); fi
             python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET" "${sd_pkg[@]}"
         fi
     fi
