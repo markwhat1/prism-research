@@ -56,6 +56,12 @@ if [[ "$PATCH_EXIT" != 0 && ( "$PATCH_EXIT" != 1 || "$FORM" != joint || "$STOP_O
         "without MLV2_ILCE6400_STOP_ONLY=1" >&2
     exit 2
 fi
+# MLV2_ILCE6400_INSTALL_EXIT=1 keeps the shipped joint archive and drops card polling.
+INSTALL_EXIT="${MLV2_ILCE6400_INSTALL_EXIT:-0}"
+if [[ "$INSTALL_EXIT" != 0 && ( "$INSTALL_EXIT" != 1 || "$FORM" != joint || "$STOP_ONLY" != 0 || "$PATCH_EXIT" != 0 ) ]]; then
+    echo "MLV2_ILCE6400_INSTALL_EXIT must be 0 or 1, and 1 needs joint without diagnostics" >&2
+    exit 2
+fi
 # poke() has no caller in the stop-only guard.
 guard_defs=()
 if [[ "$STOP_ONLY" == 1 ]]; then guard_defs=(-DMLV2_SKIP_POKE=1 -Wno-unused-function); fi
@@ -291,6 +297,7 @@ if [[ "${CI_SKIP_SYSROOT:-0}" != "1" && "$TARGET" != "a7c" && "$TARGET" != "a7c_
             fi
             if [[ "$STOP_ONLY" == 1 ]]; then sd_pkg+=(--stop-only); fi
             if [[ "$PATCH_EXIT" == 1 ]]; then sd_pkg+=(--patch-exit); fi
+            if [[ "$INSTALL_EXIT" == 1 ]]; then sd_pkg+=(--install-exit); fi
             python3 -m tools.research.package_mlv2_sd --build "$OUT" --target "$TARGET" "${sd_pkg[@]}"
         fi
     fi

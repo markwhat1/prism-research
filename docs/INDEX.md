@@ -6,6 +6,8 @@ For subject lookups (an address, symbol, device, or "is E0xxx still valid?") use
 
 ## 1. Architecture & Multi-Device Platform
 
+For the ILCE-6400 install-and-exit experiment (#73), see the [worker](../tools/native_camera/mlv2/sd_boot_ilce6400_install_exit.sh) and [host tests](../tests/test_mlv2_sd_boot_install_exit.py). The worker checks the card only before installation.
+
 | Document | Purpose |
 | --- | --- |
 | [CODE_STRUCTURE.md](CODE_STRUCTURE.md) | Agentic codebase & mass-research map: mandatory lookup sequence, 31 knowledge-map areas, 11 binary/subsystem shard maps, tools, emulators, SMOD v2 wiring, hardware red lines, and CI guardrails |

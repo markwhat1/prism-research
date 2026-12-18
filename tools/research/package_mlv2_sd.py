@@ -70,6 +70,7 @@ def build_mlv2_sd_package(
     wifisync_auto_on: Path | None = None,
     stop_only: bool = False,
     patch_exit: bool = False,
+    install_exit: bool = False,
 ) -> dict[str, object]:
     """Write card/MLV2.TAR and companion/mlv2_sd_boot.sh for one build.
 
@@ -83,6 +84,8 @@ def build_mlv2_sd_package(
 
     patch_exit does the same with that issue's second diagnostic worker, which installs the patches and ends.
     It takes only the shipped joint archive, byte for byte (SHIPPED_JOINT_TAR_SHA256).
+
+    install_exit uses the same pinned archive and leaves the mods active without polling the card.
     """
     norm_target = {
         "a6100": "ilce_6100",
@@ -102,6 +105,8 @@ def build_mlv2_sd_package(
             raise ValueError("The joint form keeps the default bundle; --mod, --dir and --slim replace it")
         wifisync = read_auto_on_wifisync(wifisync_auto_on)
 
+    if install_exit and (stop_only or patch_exit or wifisync is None):
+        raise ValueError("Install-exit requires the joint ILCE-6400 form without diagnostics")
     if stop_only and patch_exit:
         raise ValueError("The stop-only and patch-exit diagnostic packages exclude each other")
     if patch_exit and wifisync is None:
@@ -203,6 +208,8 @@ def build_mlv2_sd_package(
             )
 
     digest = hashlib.sha256(payload).hexdigest()
+    if install_exit and digest != SHIPPED_JOINT_TAR_SHA256:
+        raise ValueError(f"Install-exit needs the shipped joint archive, got {digest}")
     if patch_exit and digest != SHIPPED_JOINT_TAR_SHA256:
         raise ValueError(
             f"The patch-exit package needs the shipped joint archive {SHIPPED_JOINT_TAR_SHA256}; this build's is {digest}"
@@ -210,6 +217,8 @@ def build_mlv2_sd_package(
 
     if stop_only:
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_stop_only.sh"
+    elif install_exit:
+        sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_install_exit.sh"
     elif patch_exit:
         sh_template = "tools/native_camera/mlv2/sd_boot_ilce6400_patch_exit.sh"
     elif norm_target == "ilce_7rm4a":
@@ -291,6 +300,7 @@ def main(argv: list[str] | None = None):
         action="store_true",
         help="Diagnostic, never shipped (a6400-wifi#73): the shipped archive with the worker that patches and ends.",
     )
+    parser.add_argument("--install-exit", action="store_true", help="Keep joint mods active without card polling")
     args = parser.parse_args(argv)
     res = build_mlv2_sd_package(
         args.build,
@@ -302,6 +312,7 @@ def main(argv: list[str] | None = None):
         wifisync_auto_on=args.wifisync_auto_on,
         stop_only=args.stop_only,
         patch_exit=args.patch_exit,
+        install_exit=args.install_exit,
     )
     print(
         f"Packaged MLV2.TAR ({res['tar_bytes']} B, sha256={str(res['tar_sha256'])[:12]}...) "
